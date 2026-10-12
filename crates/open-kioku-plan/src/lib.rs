@@ -893,7 +893,8 @@ impl<'a> PlanEngine<'a> {
         context: &ContextPack,
     ) -> Result<(ValidationSelection, usize)> {
         let mut candidates = context.validation_plan.tests.clone();
-        let selector = TestSelector::new(self.store as &dyn MetadataStore);
+        let selector = TestSelector::new(self.store as &dyn MetadataStore)
+            .with_graph(self.store as &dyn open_kioku_storage::GraphStore);
         // Test-file callables near the change that match no runner discovery rule are withheld,
         // and counted so the plan says so instead of reporting that no tests exist.
         let mut withheld_helper_ids = std::collections::BTreeSet::new();

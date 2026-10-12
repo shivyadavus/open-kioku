@@ -292,7 +292,12 @@ pub const LANGUAGE_ADAPTER_SEMANTICS_VERSION: &str = "ri3-language-semantics-v1"
 /// names its locals, fields, parameters and properties bind with their types, its `using`
 /// directives and its base lists; a v23 index holds none of them, so resolves no C#
 /// relationship.
-pub const PARSER_SEMANTICS_VERSION: &str = "tier1-parser-semantics-v24";
+/// v25: a C# method xUnit, NUnit or MSTest runs (`[Fact]`, `[Test]`, `[TestMethod]` in a
+/// `[TestClass]`) is a test whose command filters `dotnet test` to it in its project, and a
+/// `<Project>.Tests` directory is a test path; one its runner skips (`Skip =`, `[Ignore]`) is
+/// `disabled_symbol`, and a C# target's id carries its signature, so overloads are distinct. A
+/// v24 index holds every C# callable of a test file as a helper, and none outside one as a test.
+pub const PARSER_SEMANTICS_VERSION: &str = "tier1-parser-semantics-v25";
 
 /// Languages with a relationship adapter. C# joined with parser semantics v24.
 const TIER1_LANGUAGES: [&str; 7] = [

@@ -3514,7 +3514,7 @@ fn symbol_contains(outer: &Symbol, inner: &Symbol) -> bool {
 }
 
 fn recommended_tests(store: &dyn OkStore, changed_files: &[PathBuf]) -> Result<Vec<TestTarget>> {
-    let selector = TestSelector::new(store);
+    let selector = TestSelector::new(store).with_graph(store);
     let mut tests = Vec::new();
     for path in changed_files {
         tests.extend(selector.for_changed_path_with_evidence(path, 8)?);

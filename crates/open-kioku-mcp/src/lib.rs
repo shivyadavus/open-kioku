@@ -987,10 +987,12 @@ async fn dispatch(
             let path = optional_str(&params, "path")?.unwrap_or_default();
             // The selection `ok tests` reports, so both surfaces rank the same targets and
             // account for the same withheld ones.
-            Ok(json!(TestSelector::new(store).select_for_changed_path(
-                Path::new(path),
-                limit(&params)
-            )?))
+            Ok(json!(TestSelector::new(store)
+                .with_graph(store)
+                .select_for_changed_path(
+                    Path::new(path),
+                    limit(&params)
+                )?))
         }
         "get_definition" => {
             let query = required_str(&params, "query")?;

@@ -800,7 +800,8 @@ impl<'a> ContextPackBuilder<'a> {
             annotate_results_with_git_history(self.store, self.history_store, &mut primary_files)?;
         annotate_results_with_git_history(self.store, self.history_store, &mut supporting_files)?;
 
-        let selector = TestSelector::new(self.store as &dyn open_kioku_storage::MetadataStore);
+        let selector = TestSelector::new(self.store as &dyn open_kioku_storage::MetadataStore)
+            .with_graph(self.store as &dyn open_kioku_storage::GraphStore);
         let mut tests_by_id = std::collections::BTreeMap::new();
         // Test-file callables near the change that match no runner discovery rule. A runner
         // configured to collect them would run them, so they are counted, never dropped silently.

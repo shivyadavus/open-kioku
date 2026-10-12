@@ -1043,7 +1043,9 @@ pub async fn run_cli() -> anyhow::Result<()> {
         }
         Command::Tests { changed } => {
             let store = open_store(&repo)?;
-            let selection = TestSelector::new(&store).select_for_changed_path(&changed, 20)?;
+            let selection = TestSelector::new(&store)
+                .with_graph(&store)
+                .select_for_changed_path(&changed, 20)?;
             output(cli.json, &selection, || print_test_selection(&selection))?;
         }
         Command::Context {

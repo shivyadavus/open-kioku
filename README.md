@@ -242,7 +242,7 @@ Semantic retrieval is optional and local (`ok --repo . semantic index`, then `ok
 
 ## Language Support
 
-Tree-sitter parsing and symbol extraction cover **Rust, Python, TypeScript/TSX, JavaScript/JSX, Go, Java, and C#**. C# calls, type uses and base lists are resolved through namespaces and `using` directives; calls to static members through a type's name, extension methods, `global using` and the project model are not resolved yet, and no C# callable counts as a test. YAML and JSON are parsed structurally; file/chunk indexing also covers TOML, SQL, Markdown, Terraform, and other repository text. Language-aware resolution adds scope, import, receiver/type, containment, and inheritance semantics where supported.
+Tree-sitter parsing and symbol extraction cover **Rust, Python, TypeScript/TSX, JavaScript/JSX, Go, Java, and C#**. C# calls, type uses and base lists are resolved through namespaces and `using` directives; calls to static members through a type's name, extension methods, `global using` and the project model are not resolved yet. xUnit, NUnit and MSTest tests are discovered, each with a `dotnet test` command scoped to its project and filtered to it, and a test is linked to the file it calls or uses a type of only through those proven relationships. YAML and JSON are parsed structurally; file/chunk indexing also covers TOML, SQL, Markdown, Terraform, and other repository text. Language-aware resolution adds scope, import, receiver/type, containment, and inheritance semantics where supported.
 
 Exact Java definitions and references from a `scip-java` index: [`docs/guides/java-scip.md`](docs/guides/java-scip.md)
 
