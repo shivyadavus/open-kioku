@@ -5,9 +5,9 @@ use open_kioku_core::{
     ConfidenceBreakdown, ConfidenceSignalInput, ContextBudget, ContextPack, ContextSelectedUnit,
     ContextUnitKind, CoverageGap, CoverageInput, Evidence, EvidenceId, EvidenceSourceType, File,
     FileRange, GraphEdge, GraphEdgeType, GraphNodeType, HistorySignalQuery, NegativeEvidence,
-    RetrievalAuthority, RetrievalDiagnostics, RetrievalSourceCount, RetrievalSourceKind,
-    RetrievalTrace, RetrievalUnitKey, RiskReport, RuntimeSignal, ScoreComponent, SearchResult,
-    Symbol, ValidationPlan,
+    PrunedSourceLinks, RetrievalAuthority, RetrievalDiagnostics, RetrievalSourceCount,
+    RetrievalSourceKind, RetrievalTrace, RetrievalUnitKey, RiskReport, RuntimeSignal,
+    ScoreComponent, SearchResult, Symbol, ValidationPlan,
 };
 use open_kioku_errors::Result;
 use open_kioku_impact::ImpactEngine;
@@ -19,6 +19,7 @@ use open_kioku_tests::TestSelector;
 pub mod candidates;
 mod evidence_pairs;
 mod lattice;
+mod pruned_evidence;
 mod region;
 pub mod routing;
 pub mod search;
@@ -509,6 +510,9 @@ pub struct ContextPackBuilder<'a> {
     search_index: Option<&'a dyn SearchIndex>,
     ranking_options: RankingOptions,
     abstention_policy: Option<open_kioku_core::abstention::RuntimeAbstentionPolicy>,
+    /// The queried repository's root, where evidence tying a task name to a pruned directory
+    /// is read (see [`pruned_source_links`]). Without one, only evidence from the index is.
+    repository_root: Option<&'a std::path::Path>,
 }
 
 /// Ids of the indexed test-file callables matching no default runner discovery rule whose
@@ -551,7 +555,16 @@ impl<'a> ContextPackBuilder<'a> {
             search_index: None,
             ranking_options: RankingOptions::default(),
             abstention_policy: None,
+            repository_root: None,
         }
+    }
+
+    /// The root of the repository the pack is built for. Pruned-directory evidence reads the
+    /// importing files and asks Git there, never at the root the index recorded, which an index
+    /// copied or moved from another checkout still names.
+    pub fn with_repository_root(mut self, root: Option<&'a std::path::Path>) -> Self {
+        self.repository_root = root;
+        self
     }
 
     pub fn with_search_index(mut self, search_index: Option<&'a dyn SearchIndex>) -> Self {
@@ -889,13 +902,25 @@ impl<'a> ContextPackBuilder<'a> {
         // manifest that cannot be read at all, are both reported as unavailable rather than as
         // full coverage; the read never fails the pack, which built without consulting the
         // manifest before this.
-        let coverage = match self.store.index_coverage() {
+        let coverage_record = self.store.index_coverage();
+        let coverage = match &coverage_record {
             Ok(Some(coverage)) => CoverageInput::Recorded(coverage.gaps()),
             Ok(None) => CoverageInput::Unavailable,
             // The read failed rather than the index having published nothing; the pack says so
             // instead of claiming the index omitted nothing, and still builds. `ok plan` takes
             // the full manifest and still fails on this state.
             Err(_) => CoverageInput::Unreadable,
+        };
+        let pruned_source = match &coverage_record {
+            Ok(Some(record)) => pruned_source_links(
+                self.store,
+                record,
+                task,
+                &primary_files,
+                &supporting_files,
+                self.repository_root,
+            ),
+            _ => PrunedSourceLinks::default(),
         };
         let primary_languages = primary_language_keys(self.store, coverage.gaps(), &primary_files)?;
         // Negative evidence is built first: the confidence breakdown counts the items it
@@ -910,6 +935,7 @@ impl<'a> ContextPackBuilder<'a> {
             unmatched_anchors: &unmatched_anchors,
             coverage: &coverage,
             withheld_helper_count: withheld_helper_ids.len(),
+            pruned_source: &pruned_source,
         });
         let mut confidence_breakdown = confidence_for_context(ContextConfidenceInputs {
             task,
@@ -924,6 +950,7 @@ impl<'a> ContextPackBuilder<'a> {
             runtime_signal_count_value: runtime_signals.len(),
             coverage: &coverage,
             primary_language_keys: &primary_languages,
+            pruned_source: &pruned_source,
         });
         if let Some(missing) = retrieval_diagnostics
             .selection
@@ -961,6 +988,11 @@ impl<'a> ContextPackBuilder<'a> {
             confidence_breakdown.caveats.push(caveat);
         }
         let confidence_summary = confidence_summary(&confidence_breakdown);
+        let pruned_source = open_kioku_core::PrunedSourceMemo::new(
+            &primary_files,
+            &supporting_files,
+            pruned_source,
+        );
         let mut pack = ContextPack {
             task: task.into(),
             intent: classify_intent(task).into(),
@@ -1003,6 +1035,7 @@ impl<'a> ContextPackBuilder<'a> {
             architecture_policy: None,
             confidence_summary,
             confidence_breakdown,
+            pruned_source: Some(pruned_source),
         };
         crate::apply_calibrated_abstention(self.abstention_policy.as_ref(), &mut pack);
         Ok(pack)
@@ -1624,6 +1657,7 @@ struct NegativeEvidenceInputs<'a> {
     coverage: &'a CoverageInput,
     /// Distinct test-file callables near the change withheld as matching no discovery rule.
     withheld_helper_count: usize,
+    pruned_source: &'a PrunedSourceLinks,
 }
 
 /// `unmatched` anchors split into (hyphenated task words, identifiers), each in task order.
@@ -1658,15 +1692,73 @@ fn anchor_miss_reason(identifiers: &[&str], words: &[&str]) -> String {
 }
 
 /// With a majority coverage gap the index never read most of a language, so a name it does
-/// not hold is not thereby absent from the repository.
-fn anchor_miss_probe(identifiers: &[&str], excluded_source: bool) -> &'static str {
+/// not hold is not thereby absent from the repository; beside a pruned directory holding
+/// tracked source that the task reaches, the probe names that directory instead.
+fn anchor_miss_probe(
+    identifiers: &[&str],
+    excluded_source: bool,
+    pruned_source: &PrunedSourceLinks,
+) -> String {
     if identifiers.is_empty() {
-        "Run `ok search <word>` for each hyphenated word; a word the index does not hold may be ordinary prose rather than a name in this repository."
+        "Run `ok search <word>` for each hyphenated word; a word the index does not hold may be ordinary prose rather than a name in this repository.".into()
+    } else if let Some(probe) = pruned_source.anchor_probe(excluded_source) {
+        probe
     } else if excluded_source {
-        "Run `ok search <identifier>` for each name; the index excluded most of a language's source (see the `coverage` negative evidence), so a name it does not hold may be defined in those files."
+        "Run `ok search <identifier>` for each name; the index excluded most of a language's source (see the `coverage` negative evidence), so a name it does not hold may be defined in those files.".into()
     } else {
-        "Run `ok search <identifier>` for each name; a name the index does not hold either does not exist in this repository or needs `ok index`."
+        "Run `ok search <identifier>` for each name; a name the index does not hold either does not exist in this repository or needs `ok index`.".into()
     }
+}
+
+/// The pruned directories holding git-tracked source that `task` reaches, per
+/// [`open_kioku_core::IndexCoverage::pruned_source_links`]: those whose path the task names,
+/// and those that positive evidence ties a task name to (see `pruned_evidence`). A name the
+/// index does not define is never linked on its absence alone: a library type, a field, a local
+/// or a name the task asks to create is absent too. Context and plan pass the same pack
+/// selection, so both surfaces link a task to the same directories.
+///
+/// Nothing is looked up unless the coverage record lists a directory holding tracked source,
+/// and names are looked for only beside one whose tracked source counts as missing. `root` is
+/// the queried repository's root: importing files are read, and Git is asked, there, and an
+/// absolute task path is read under it. Without it only the index's import records count. A
+/// failed read links nothing rather than failing the pack.
+pub fn pruned_source_links(
+    store: &dyn OkStore,
+    coverage: &open_kioku_core::IndexCoverage,
+    task: &str,
+    primary: &[SearchResult],
+    supporting: &[SearchResult],
+    root: Option<&std::path::Path>,
+) -> PrunedSourceLinks {
+    if !coverage
+        .pruned
+        .iter()
+        .any(|dir| dir.tracked_source_files.is_some_and(|count| count > 0))
+    {
+        return PrunedSourceLinks::default();
+    }
+    let hides_source = coverage.may_hide_tracked_source();
+    // The root reads a path spelled absolute, and the importing files and tracked names that
+    // evidence comes from.
+    let spells_absolute_path = task.split_whitespace().any(|token| {
+        let token = token.trim_start_matches(['`', '"', '\'', '(']);
+        token.starts_with('/')
+            || token
+                .as_bytes()
+                .get(1..3)
+                .is_some_and(|rest| rest == b":\\" || rest == b":/")
+    });
+    // Canonical, as the index records its root and as a task spells an absolute path.
+    let root = root
+        .filter(|_| hides_source || spells_absolute_path)
+        .map(|root| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+    let ties = if hides_source {
+        let selected = primary.iter().chain(supporting).collect::<Vec<_>>();
+        pruned_evidence::tied_undefined_names(store, coverage, task, &selected, root.as_deref())
+    } else {
+        Vec::new()
+    };
+    coverage.pruned_source_links(task, root.as_deref().and_then(|root| root.to_str()), &ties)
 }
 
 fn negative_evidence_for_context(inputs: NegativeEvidenceInputs<'_>) -> Vec<NegativeEvidence> {
@@ -1680,6 +1772,7 @@ fn negative_evidence_for_context(inputs: NegativeEvidenceInputs<'_>) -> Vec<Nega
         unmatched_anchors,
         coverage,
         withheld_helper_count,
+        pruned_source,
     } = inputs;
     let mut items = Vec::new();
     if primary_files.is_empty() {
@@ -1705,18 +1798,21 @@ fn negative_evidence_for_context(inputs: NegativeEvidenceInputs<'_>) -> Vec<Nega
             ],
             reason: anchor_miss_reason(&identifiers, &words),
             confidence: 0.85,
-            suggested_next_probe: Some(
-                anchor_miss_probe(
-                    &identifiers,
-                    coverage.gaps().iter().any(CoverageGap::is_majority),
-                )
-                .into(),
-            ),
+            suggested_next_probe: Some(anchor_miss_probe(
+                &identifiers,
+                coverage.gaps().iter().any(CoverageGap::is_majority),
+                pruned_source,
+            )),
         });
     }
     // A gap says what is missing; no record says nobody measured; an unreadable one says the
-    // read failed. One item covers whichever holds.
-    items.extend(NegativeEvidence::for_coverage_input(task, coverage));
+    // read failed; a pruned directory the task reaches says where. One item covers whichever
+    // holds.
+    items.extend(NegativeEvidence::for_coverage(
+        task,
+        coverage,
+        pruned_source,
+    ));
     if exact_reference_count == 0 {
         items.push(NegativeEvidence {
             query: task.into(),
@@ -1809,6 +1905,7 @@ struct ContextConfidenceInputs<'a> {
     runtime_signal_count_value: usize,
     coverage: &'a CoverageInput,
     primary_language_keys: &'a [String],
+    pruned_source: &'a PrunedSourceLinks,
 }
 
 /// Language keys (`rust`, `python`) of `selected`, sorted and deduplicated, for the coverage-gap
@@ -1857,6 +1954,7 @@ fn confidence_for_context(inputs: ContextConfidenceInputs<'_>) -> ConfidenceBrea
         runtime_signal_count_value,
         coverage,
         primary_language_keys,
+        pruned_source,
     } = inputs;
     // Relevance is measured over what the caller will actually be handed.
     let mut selected = primary_files.to_vec();
@@ -1883,6 +1981,7 @@ fn confidence_for_context(inputs: ContextConfidenceInputs<'_>) -> ConfidenceBrea
         weak_anchors: open_kioku_core::weak_named_anchors(task),
         coverage: coverage.clone(),
         primary_language_keys: primary_language_keys.to_vec(),
+        pruned_source: pruned_source.clone(),
     })
 }
 
@@ -7114,6 +7213,7 @@ mod tests {
             unmatched_anchors: &[],
             coverage: &CoverageInput::default(),
             withheld_helper_count: 0,
+            pruned_source: &PrunedSourceLinks::default(),
         });
         assert!(negative
             .iter()
@@ -7132,6 +7232,7 @@ mod tests {
             runtime_signal_count_value: 0,
             coverage: &CoverageInput::default(),
             primary_language_keys: &[],
+            pruned_source: &PrunedSourceLinks::default(),
         });
         assert_ne!(breakdown.overall_enum, Confidence::Exact);
         assert!(breakdown.overall_score <= 0.74, "{breakdown:?}");
@@ -7187,6 +7288,7 @@ mod tests {
                 unmatched_anchors: unmatched,
                 coverage: &CoverageInput::default(),
                 withheld_helper_count: 0,
+                pruned_source: &PrunedSourceLinks::default(),
             })
             .into_iter()
             .find(|item| item.scope == negative_evidence_scope::ANCHOR)
@@ -7298,6 +7400,7 @@ mod tests {
             unmatched_anchors: &unmatched,
             coverage: &CoverageInput::default(),
             withheld_helper_count: 0,
+            pruned_source: &PrunedSourceLinks::default(),
         });
         let anchor = negative
             .iter()
@@ -7325,6 +7428,7 @@ mod tests {
             runtime_signal_count_value: 0,
             coverage: &CoverageInput::default(),
             primary_language_keys: &[],
+            pruned_source: &PrunedSourceLinks::default(),
         });
         assert_eq!(breakdown.overall_enum, Confidence::Low);
         assert!(breakdown.overall_score <= 0.50, "{breakdown:?}");
@@ -7356,6 +7460,7 @@ mod tests {
             unmatched_anchors: &unmatched,
             coverage: &CoverageInput::default(),
             withheld_helper_count: 0,
+            pruned_source: &PrunedSourceLinks::default(),
         });
         assert_eq!(
             open_kioku_core::negative_evidence_signal_count(&negative),
@@ -7374,6 +7479,7 @@ mod tests {
             runtime_signal_count_value: 0,
             coverage: &CoverageInput::default(),
             primary_language_keys: &[],
+            pruned_source: &PrunedSourceLinks::default(),
         });
         assert!(breakdown.overall_score <= 0.60, "{breakdown:?}");
         assert!(breakdown
@@ -7427,6 +7533,7 @@ mod tests {
                 unmatched_anchors: &unmatched,
                 coverage,
                 withheld_helper_count: 0,
+                pruned_source: &PrunedSourceLinks::default(),
             });
             let breakdown = confidence_for_context(ContextConfidenceInputs {
                 task,
@@ -7441,6 +7548,7 @@ mod tests {
                 runtime_signal_count_value: 0,
                 coverage,
                 primary_language_keys: &[],
+                pruned_source: &PrunedSourceLinks::default(),
             });
             (negative, breakdown)
         };

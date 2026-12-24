@@ -639,6 +639,7 @@ mod tests {
             confidence_summary: "test".into(),
             confidence_breakdown: open_kioku_core::ConfidenceBreakdown::default(),
             retrieval_diagnostics: Default::default(),
+            pruned_source: None,
         }
     }
 

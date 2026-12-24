@@ -18,12 +18,14 @@ open-kioku-core = { version = "5.0.0", path = "../open-kioku-core" }
 open-kioku-errors = { version = "5.0.0", path = "../open-kioku-errors" }
 open-kioku-format = { version = "5.0.0", path = "../open-kioku-format" }
 open-kioku-impact = { version = "5.0.0", path = "../open-kioku-impact" }
+open-kioku-languages = { version = "5.0.0", path = "../open-kioku-languages" }
 open-kioku-ranking = { version = "5.0.0", path = "../open-kioku-ranking" }
 open-kioku-search-regex = { version = "5.0.0", path = "../open-kioku-search-regex" }
 open-kioku-search-tantivy = { version = "5.0.0", path = "../open-kioku-search-tantivy" }
 open-kioku-storage = { version = "5.0.0", path = "../open-kioku-storage" }
 open-kioku-tests = { version = "5.0.0", path = "../open-kioku-tests" }
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 open-kioku-storage-sqlite = { version = "5.0.0", path = "../open-kioku-storage-sqlite" }
