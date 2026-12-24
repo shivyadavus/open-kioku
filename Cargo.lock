@@ -2676,6 +2676,7 @@ dependencies = [
  "open-kioku-errors",
  "open-kioku-format",
  "open-kioku-impact",
+ "open-kioku-languages",
  "open-kioku-ranking",
  "open-kioku-search-regex",
  "open-kioku-search-tantivy",
@@ -2683,6 +2684,7 @@ dependencies = [
  "open-kioku-storage-sqlite",
  "open-kioku-tests",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

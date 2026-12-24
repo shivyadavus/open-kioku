@@ -74,6 +74,7 @@ fn build_context_pack_with_config(
     ranking_options.query = Some(task.into());
     let builder = ContextPackBuilder::new(store as &dyn OkStore)
         .with_history_store(Some(store))
+        .with_repository_root(Some(repo))
         .with_ranking_options(ranking_options)
         .with_abstention_policy(
             open_kioku_core::abstention::AbstentionActivation::load_for_repo(repo)

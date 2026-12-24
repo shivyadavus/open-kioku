@@ -106,6 +106,7 @@ fn build_context_for_task(
     let search_dir = default_index_dir(repo);
     let builder = ContextPackBuilder::new(store as &dyn OkStore)
         .with_history_store(Some(store))
+        .with_repository_root(Some(repo))
         .with_abstention_policy(
             open_kioku_core::abstention::AbstentionActivation::load_for_repo(repo)
                 .map(|activation| activation.policy),
@@ -877,6 +878,7 @@ async fn dispatch(
             let report = PlanEngine::new(store as &dyn OkStore)
                 .with_search_index(search_index.as_ref().map(|idx| idx as &dyn SearchIndex))
                 .with_history_store(Some(store))
+                .with_repository_root(Some(repo))
                 .with_memory_facts(memory_facts)
                 .with_memory_enabled(config.memory.enabled)
                 .plan_from_context(&task, limit, context)?;
@@ -2365,10 +2367,12 @@ fn contract_plan_from_params(
     let memory_facts = RepoMemoryStore::search_repo(repo, &task, 8)?;
     let mut context = ContextPackBuilder::new(store as &dyn OkStore)
         .with_history_store(Some(store))
+        .with_repository_root(Some(repo))
         .build(&task, limit)?;
     context.architecture_policy = configured_architecture_policy_report(repo, store)?;
     let plan = PlanEngine::new(store as &dyn OkStore)
         .with_history_store(Some(store))
+        .with_repository_root(Some(repo))
         .with_memory_facts(memory_facts)
         .with_memory_enabled(config.memory.enabled)
         .plan_from_context(&task, limit, context)?;

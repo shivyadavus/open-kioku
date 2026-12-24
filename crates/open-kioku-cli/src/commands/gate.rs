@@ -332,6 +332,7 @@ fn gate_build_plan(
     let report = PlanEngine::new(&store as &dyn OkStore)
         .with_search_index(search_index.as_ref().map(|idx| idx as &dyn SearchIndex))
         .with_history_store(Some(&store))
+        .with_repository_root(Some(repo))
         .with_memory_facts(RepoMemoryStore::search_repo(repo, task, 8)?)
         .with_memory_enabled(config.memory.enabled)
         .plan_from_context(task, limit, context)?;

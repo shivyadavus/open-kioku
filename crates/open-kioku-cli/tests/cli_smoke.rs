@@ -8410,6 +8410,935 @@ fn a_git_ignored_tree_of_installed_packages_is_reported_without_capping() {
     assert_eq!(value["verdict"], "safe_to_start", "{value}");
 }
 
+/// Write `files` under `repo`, commit them, turn each of `stray_git` into a nested work tree
+/// with `git init` (which discovery prunes as `submodule`; the files stay tracked here), then
+/// `ok init` and `ok index`.
+fn pruned_source_fixture(files: &[(&str, &str)], stray_git: &[&str]) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    for (path, content) in files {
+        let path = repo.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    commit_all(repo, "initial");
+    for dir in stray_git {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo.join(dir))
+            .args(["init", "--quiet"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init {dir}");
+    }
+    for step in ["init", "index"] {
+        run({
+            let mut command = ok();
+            command.arg(step).arg(repo);
+            command
+        });
+    }
+    temp
+}
+
+/// Every caveat, blocker and negative evidence text of a context or plan report.
+fn report_texts(report: &serde_json::Value) -> Vec<String> {
+    let breakdown = &report["confidence_breakdown"];
+    let strings = |value: &serde_json::Value| -> Vec<String> {
+        value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut texts = strings(&breakdown["caveats"]);
+    texts.extend(strings(&breakdown["blockers"]));
+    for item in report["negative_evidence"]
+        .as_array()
+        .expect("negative_evidence")
+    {
+        texts.push(item["reason"].as_str().unwrap_or_default().to_owned());
+        texts.push(
+            item["suggested_next_probe"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+    }
+    texts
+}
+
+fn has_pruned_source_signal(report: &serde_json::Value) -> bool {
+    report["confidence_breakdown"]["components"]
+        .as_array()
+        .expect("components")
+        .iter()
+        .any(|component| component["signal"] == open_kioku_core::PRUNED_SOURCE_SIGNAL)
+}
+
+/// The `anchor` item's next probe, when the report has one.
+fn anchor_probe(report: &serde_json::Value) -> Option<String> {
+    report["negative_evidence"]
+        .as_array()
+        .expect("negative_evidence")
+        .iter()
+        .find(|item| item["scope"] == "anchor")
+        .and_then(|item| item["suggested_next_probe"].as_str())
+        .map(str::to_owned)
+}
+
+/// Asserts that context and plan, on the CLI and over MCP, link `task` to `dir`: a coverage
+/// caveat naming it, the zero-weight signal citing `coverage:pruned:<dir>`, the `coverage`
+/// item, and a probe that says the name may be in `dir` instead of that it does not exist. With
+/// `capped` (the task names the directory's path) the 0.50 cap and its blocker apply; without it
+/// (a tied name) neither does, and the score stays below `High`.
+/// Either way `ok preflight` does not say `safe_to_start`. CLI and MCP report the same caveats
+/// and score.
+fn assert_task_reaches_pruned_source(repo: &std::path::Path, task: &str, dir: &str, capped: bool) {
+    let (cli, mcp) = coverage_surfaces(repo, task);
+    for (index, kind) in [(0, "context"), (1, "plan")] {
+        for (surface, report) in [("cli", &cli[index]), ("mcp", &mcp[index])] {
+            let label = format!("{surface} {kind} for {task:?}");
+            let breakdown = &report["confidence_breakdown"];
+            assert!(
+                coverage_caveats(report)
+                    .iter()
+                    .any(|caveat| caveat.contains(&format!("{dir}/"))
+                        && caveat.contains("which the index pruned")),
+                "{label}: no caveat naming {dir}/: {breakdown}"
+            );
+            assert!(has_pruned_source_signal(report), "{label}: {breakdown}");
+            assert!(
+                breakdown["components"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(
+                        |component| component["evidence_ids"].as_array().is_some_and(|ids| ids
+                            .iter()
+                            .any(|id| *id == format!("coverage:pruned:{dir}")))
+                    ),
+                "{label}: {breakdown}"
+            );
+            let blocked = breakdown["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|blocker| {
+                    blocker.as_str().is_some_and(|text| {
+                        text.starts_with("the task names a directory the index pruned: ")
+                            && text.contains(&format!("{dir}/"))
+                    })
+                });
+            assert_eq!(blocked, capped, "{label}: {breakdown}");
+            let ceiling = if capped { 0.50 } else { 0.74 };
+            assert!(
+                breakdown["overall_score"].as_f64().unwrap() <= ceiling + 1e-6,
+                "{label}: {breakdown}"
+            );
+            let item = coverage_negative_evidence(report)
+                .unwrap_or_else(|| panic!("{label}: no coverage item: {report}"));
+            assert!(
+                item["inspected_sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|source| *source == format!("coverage:pruned:{dir}")),
+                "{label}: {item}"
+            );
+            if let Some(probe) = anchor_probe(report) {
+                assert!(
+                    probe.contains(&format!("may be in {dir}/, which the index pruned")),
+                    "{label}: {probe}"
+                );
+            }
+            for text in report_texts(report) {
+                assert!(
+                    !text.contains("does not exist in this repository"),
+                    "{label}: {text}"
+                );
+            }
+        }
+        assert_eq!(
+            cli[index]["confidence_breakdown"]["caveats"],
+            mcp[index]["confidence_breakdown"]["caveats"],
+            "{kind}: CLI and MCP disagree"
+        );
+        // The CLI prints the f32 score at its own precision and MCP widens it to f64.
+        let score = |report: &serde_json::Value| {
+            report["confidence_breakdown"]["overall_score"]
+                .as_f64()
+                .unwrap()
+        };
+        assert!(
+            (score(&cli[index]) - score(&mcp[index])).abs() < 1e-6,
+            "{kind}: CLI and MCP disagree"
+        );
+    }
+    let out = run({
+        let mut command = ok();
+        command
+            .arg("--repo")
+            .arg(repo)
+            .arg("preflight")
+            .arg(task)
+            .arg("--format")
+            .arg("json");
+        command
+    });
+    let preflight: serde_json::Value = serde_json::from_str(&out).expect("preflight json");
+    assert_ne!(
+        preflight["verdict"], "safe_to_start",
+        "{task:?}: {preflight}"
+    );
+}
+
+/// Asserts that neither context nor plan, on either surface, reports a pruned directory for
+/// `task`.
+fn assert_task_reaches_no_pruned_source(repo: &std::path::Path, task: &str) {
+    let (cli, mcp) = coverage_surfaces(repo, task);
+    for (index, kind) in [(0, "context"), (1, "plan")] {
+        for (surface, report) in [("cli", &cli[index]), ("mcp", &mcp[index])] {
+            let label = format!("{surface} {kind} for {task:?}");
+            assert!(!has_pruned_source_signal(report), "{label}: {report}");
+            for text in report_texts(report) {
+                assert!(!text.contains("which the index pruned"), "{label}: {text}");
+                assert!(
+                    !text.contains("a directory the index pruned"),
+                    "{label}: {text}"
+                );
+            }
+        }
+    }
+}
+
+/// #679: a tracked directory behind a stray `.git` is pruned as a nested repository, and its
+/// committed source counts as missing. A task naming a function that indexed code imports from
+/// there, and that only that directory defines, must not be told the name does not exist:
+/// context and plan name the directory, on the CLI and over MCP, and a task naming the path caps
+/// at 0.50. A task whose names the index defines gets nothing, and a stray `.git` at a
+/// secret-like path is never named, though a tracked file there is named after the task's name.
+#[test]
+fn a_name_in_tracked_source_behind_a_stray_git_points_at_the_pruned_directory() {
+    let temp = pruned_source_fixture(
+        &[
+            (
+                "src/lib.rs",
+                "pub mod billing;\n\npub fn live_entry() -> u32 {\n    billing::invoice_total()\n}\n",
+            ),
+            (
+                "src/billing.rs",
+                "pub fn invoice_total() -> u32 {\n    7\n}\n",
+            ),
+            (
+                "app/close.py",
+                "from tools.ledger.rollover import ledger_rollover_total\n\n\ndef close_day():\n    return ledger_rollover_total()\n",
+            ),
+            (
+                "tools/ledger/rollover.py",
+                "def ledger_rollover_total():\n    return 1\n",
+            ),
+            (
+                "ops/.ssh/keyring/rotate_keyring_entry.rs",
+                "pub fn rotate_keyring_entry() -> u32 {\n    2\n}\n",
+            ),
+        ],
+        &["tools/ledger", "ops/.ssh/keyring"],
+    );
+    let repo = temp.path();
+    let status = status_json(repo);
+    let pruned = &status["coverage"]["pruned"];
+    assert_eq!(pruned[0]["path"], "tools/ledger", "{status}");
+    assert_eq!(pruned[0]["reason"], "submodule");
+    assert_eq!(pruned[0]["tracked_source_files"], 1);
+
+    assert_task_reaches_pruned_source(
+        repo,
+        "fix ledger_rollover_total rounding in the invoice path",
+        "tools/ledger",
+        false,
+    );
+    // Named by path rather than by an identifier.
+    assert_task_reaches_pruned_source(
+        repo,
+        "explain tools/ledger/rollover.py",
+        "tools/ledger",
+        true,
+    );
+    // A name the index defines is answered from indexed code.
+    assert_task_reaches_no_pruned_source(repo, "fix invoice_total rounding in live_entry");
+
+    // Only the secret-like directory's file names this name, so it is named nowhere, on any
+    // surface, and nothing else ties the name to `tools/ledger/`.
+    assert_task_reaches_no_pruned_source(repo, "fix rotate_keyring_entry expiry");
+    let (cli, mcp) = coverage_surfaces(repo, "fix rotate_keyring_entry expiry");
+    for reports in [&cli, &mcp] {
+        for report in reports.iter() {
+            assert!(!report.to_string().contains(".ssh"), "{report}");
+        }
+    }
+}
+
+/// #679: an undeclared `build/` holding committed source is pruned on the weak rule. A task
+/// naming a function defined only there, or naming the directory's path, is told the name may
+/// be there, with the cap. A committed `dist/` beside `package.json` is build output on strong
+/// evidence: a name missing from the index never links to it, and a task naming it is told so
+/// without the cap.
+#[test]
+fn an_undeclared_build_dir_with_tracked_source_is_named_and_strong_build_output_is_not() {
+    let temp = pruned_source_fixture(
+        &[
+            (
+                "app/main.py",
+                "from tools.build.plan import compile_release_plan\n\n\ndef run_release():\n    return compile_release_plan()\n",
+            ),
+            (
+                "tools/build/plan.py",
+                "def compile_release_plan():\n    return 1\n",
+            ),
+        ],
+        &[],
+    );
+    let repo = temp.path();
+    let status = status_json(repo);
+    assert_eq!(
+        status["coverage"]["pruned"][0]["path"], "tools/build",
+        "{status}"
+    );
+    assert_eq!(
+        status["coverage"]["pruned"][0]["reason"],
+        "undeclared_build_dir"
+    );
+    assert_task_reaches_pruned_source(
+        repo,
+        "fix compile_release_plan ordering",
+        "tools/build",
+        false,
+    );
+    assert_task_reaches_pruned_source(
+        repo,
+        "what does tools/build/plan.py return",
+        "tools/build",
+        true,
+    );
+    assert_task_reaches_no_pruned_source(repo, "fix run_release error handling");
+    // A prose mention of "build" names no directory.
+    assert_task_reaches_no_pruned_source(repo, "fix the build step in run_release");
+    // A flag is no symbol name, so it is never looked up as one.
+    assert_task_reaches_no_pruned_source(repo, "add a --dry-run flag to run_release");
+
+    let bundle = pruned_source_fixture(
+        &[
+            (
+                "package.json",
+                "{\"name\": \"ledger-web\", \"version\": \"1.0.0\"}\n",
+            ),
+            (
+                "src/index.js",
+                "export function renderLedgerPage() {\n  return 1;\n}\n",
+            ),
+            (
+                "dist/bundle.js",
+                "function bundledLedgerHelper() {\n  return 2;\n}\n",
+            ),
+        ],
+        &[],
+    );
+    let repo = bundle.path();
+    let status = status_json(repo);
+    assert_eq!(status["coverage"]["pruned"][0]["path"], "dist", "{status}");
+    assert_eq!(status["coverage"]["pruned"][0]["reason"], "build_output");
+    assert_eq!(status["coverage"]["pruned"][0]["tracked_source_files"], 1);
+    // Defined only in the bundle, and still not linked: strong evidence says it is output.
+    assert_task_reaches_no_pruned_source(repo, "fix bundledLedgerHelper in renderLedgerPage");
+    // Named by path: reported, never capped.
+    let (cli, mcp) =
+        coverage_surfaces(repo, "why does dist/bundle.js differ from renderLedgerPage");
+    for (index, kind) in [(0, "context"), (1, "plan")] {
+        for (surface, report) in [("cli", &cli[index]), ("mcp", &mcp[index])] {
+            let label = format!("{surface} {kind}");
+            assert!(
+                coverage_caveats(report).iter().any(|caveat| caveat
+                    == "index coverage: the task names dist/, which the index pruned (dist/: build output, 1 tracked source file); the index never read those files"),
+                "{label}: {report}"
+            );
+            assert!(has_pruned_source_signal(report), "{label}");
+            assert!(
+                report_texts(report)
+                    .iter()
+                    .all(|text| !text.contains("a directory the index pruned")),
+                "{label}: {report}"
+            );
+        }
+    }
+}
+
+/// #679, most common shape: indexed code calls a function that only a pruned directory defines.
+/// The selection spells the name at the call site (`ledger/app.py`), so it is not an unmatched
+/// anchor, but no indexed symbol defines it, and the pack must still point at the directory.
+/// Path forms anchored with `../` or `/` name the directory too, while a URL whose host and path
+/// happen to spell it does not.
+#[test]
+fn a_name_called_from_indexed_code_but_defined_only_in_a_pruned_dir_points_at_it() {
+    let temp = pruned_source_fixture(
+        &[
+            (
+                "ledger/app.py",
+                "from tools.build.manifest import render_manifest\n\n\ndef post_entry(ledger, amount):\n    ledger.append(amount)\n    return sum(ledger)\n\n\ndef rate_limit(requests_per_minute):\n    return max(1, requests_per_minute)\n\n\ndef publish(ledger):\n    return render_manifest(ledger)\n",
+            ),
+            (
+                "ledger/events.py",
+                "def emit(name, payload):\n    return (name, payload)\n\n\ndef posted(entry):\n    return emit(\"ledger_posted\", entry)\n",
+            ),
+            (
+                "tools/build/manifest.py",
+                "def render_manifest(ledger):\n    return {\"entries\": list(ledger)}\n",
+            ),
+        ],
+        &[],
+    );
+    let repo = temp.path();
+    let task = "fix render_manifest output ordering";
+    // The shape under test: the selection spells the name where indexed code calls it.
+    let (cli, _) = coverage_surfaces(repo, task);
+    assert!(
+        cli[0]["primary_files"]
+            .as_array()
+            .expect("primary_files")
+            .iter()
+            .any(|result| result["path"] == "ledger/app.py"),
+        "{}",
+        cli[0]["primary_files"]
+    );
+    assert!(
+        report_texts(&cli[0])
+            .iter()
+            .all(|text| !text.contains("spelled by no selected context: render_manifest")),
+        "the name is spelled by the selection: {}",
+        cli[0]
+    );
+    assert_task_reaches_pruned_source(repo, task, "tools/build", false);
+    assert_task_reaches_pruned_source(
+        repo,
+        "edit ../tools/build/manifest.py so render_manifest sorts keys",
+        "tools/build",
+        true,
+    );
+    assert_task_reaches_pruned_source(
+        repo,
+        "edit /tools/build/manifest.py so render_manifest sorts keys",
+        "tools/build",
+        true,
+    );
+    assert_task_reaches_no_pruned_source(
+        repo,
+        "fetch rates for rate_limit from https://tools/build/rates.json",
+    );
+    // A name the selection spells only as data (an event name in a string) defines nothing,
+    // so its absence from the symbol table says nothing about the pruned directory.
+    assert_task_reaches_no_pruned_source(repo, "fix ledger_posted event emission in posted");
+}
+
+/// #679, every way indexed code uses a name besides calling it: a decorator, a callback, a
+/// value in a dict and a type annotation, each imported on its own line of a multi-line import,
+/// a Rust type (`BuildPlan::new()`, `&BuildPlan`) that `tools/build/build_plan.rs` is named
+/// after, and a TypeScript `import type {` block. Each name is defined only in the undeclared
+/// `tools/build/`, so each task must point at the directory. A name the selection spells only in
+/// a string, and that nothing ties to the directory, must not.
+#[test]
+fn a_name_indexed_code_uses_in_any_code_position_points_at_the_pruned_dir_defining_it() {
+    let temp = pruned_source_fixture(
+        &[
+            (
+                "ledger/app.py",
+                "from tools.build.manifest import (\n    ManifestRecord,\n    audit_trail,\n    load_manifest,\n    render_manifest,\n    sort_entries,\n)\n\n\ndef publish(entries):\n    return render_manifest(entries)\n\n\n@audit_trail\ndef post_entry(ledger, amount):\n    ledger.append(amount)\n    return sorted(ledger, key=sort_entries)\n\n\ndef describe(record: ManifestRecord) -> str:\n    return str(record)\n\n\nHANDLERS = {\"load\": load_manifest}\n\n\ndef dispatch(bus):\n    bus.emit(\"handle_rollover\", {})\n    return bus\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn plan_steps() -> usize {\n    let plan = BuildPlan::new();\n    plan.steps.len()\n}\n\npub fn empty_plan(plan: &BuildPlan) -> bool {\n    plan.steps.is_empty()\n}\n",
+            ),
+            (
+                "web/index.ts",
+                "export { renderBundle } from \"../tools/build/bundle\";\nimport type {\n  BundleSpec,\n} from \"../tools/build/bundle\";\n\nexport function describeBundle(spec: BundleSpec): string {\n  return spec.name;\n}\n",
+            ),
+            (
+                "tools/build/manifest.py",
+                "def render_manifest(entries):\n    return {\"entries\": list(entries)}\n\n\ndef audit_trail(fn):\n    return fn\n\n\ndef sort_entries(entry):\n    return entry\n\n\ndef load_manifest(path):\n    return path\n\n\nclass ManifestRecord:\n    pass\n\n\ndef handle_rollover(event):\n    return event\n",
+            ),
+            (
+                "tools/build/build_plan.rs",
+                "pub struct BuildPlan {\n    pub steps: Vec<String>,\n}\n\nimpl BuildPlan {\n    pub fn new() -> Self {\n        Self { steps: Vec::new() }\n    }\n}\n",
+            ),
+            (
+                "tools/build/bundle.ts",
+                "export function renderBundle(entries: number[]): string {\n  return entries.join(\",\");\n}\n\nexport interface BundleSpec {\n  name: string;\n}\n",
+            ),
+        ],
+        &[],
+    );
+    let repo = temp.path();
+    for (task, name, file) in [
+        (
+            "fix the audit_trail decorator so it records the caller",
+            "audit_trail",
+            "ledger/app.py",
+        ),
+        (
+            "fix sort_entries so equal amounts keep their order",
+            "sort_entries",
+            "ledger/app.py",
+        ),
+        (
+            "add a version field to ManifestRecord",
+            "ManifestRecord",
+            "ledger/app.py",
+        ),
+        (
+            "make load_manifest reject missing paths",
+            "load_manifest",
+            "ledger/app.py",
+        ),
+        ("add a step limit to BuildPlan", "BuildPlan", "src/lib.rs"),
+        (
+            "add an owner field to BundleSpec",
+            "BundleSpec",
+            "web/index.ts",
+        ),
+    ] {
+        // The shape under test: the selection holds the using file and spells the name, so
+        // the name is not an unmatched anchor.
+        let (cli, _) = coverage_surfaces(repo, task);
+        assert!(
+            cli[0]["primary_files"]
+                .as_array()
+                .expect("primary_files")
+                .iter()
+                .any(|result| result["path"] == file),
+            "{task}: {}",
+            cli[0]["primary_files"]
+        );
+        assert!(
+            report_texts(&cli[0])
+                .iter()
+                .all(|text| !(text.contains("spelled by no selected context")
+                    && text.contains(name))),
+            "{task}: the name is spelled by the selection: {}",
+            cli[0]
+        );
+        assert_task_reaches_pruned_source(repo, task, "tools/build", false);
+    }
+    // Spelled only as an event name in a string: data, not a use of the definition.
+    assert_task_reaches_no_pruned_source(repo, "fix handle_rollover so it skips empty events");
+}
+
+/// #679: a name the index does not define is not thereby in a pruned directory. A library type
+/// or method (`HashMap`, `OrderedDict`, `ArgumentParser`, `useState`, `or_insert_with`), a
+/// field, a local, a prose word and a name the task asks to create are all undefined too, and
+/// none is tied to `tools/build/` by an import or a file named after it, so each task stays
+/// silent. A single-word class (`Planner`) that indexed code imports from `tools/build/` is
+/// tied, though it is no named anchor.
+#[test]
+fn an_undefined_name_points_at_a_pruned_dir_only_on_evidence_tying_it_there() {
+    let temp = pruned_source_fixture(
+        &[
+            (
+                "app/ledger.py",
+                "from collections import OrderedDict\nfrom argparse import ArgumentParser\n\nfrom tools.build.plan import compile_release_plan\n\n\ndef post_totals(entries):\n    \"\"\"Post totals for each ledger entry.\"\"\"\n    totals = OrderedDict()\n    for entry in entries:\n        totals[entry.account] = totals.get(entry.account, 0) + entry.amount\n    return totals\n\n\ndef build_parser():\n    parser = ArgumentParser(prog=\"ledger\")\n    parser.add_argument(\"--dry-run\", action=\"store_true\")\n    return parser\n\n\ndef run_release():\n    return compile_release_plan()\n",
+            ),
+            (
+                "app/settle.py",
+                "from tools.build.plan import Planner\n\n\ndef settle_day(entries):\n    planner = Planner(entries)\n    return planner.rounded()\n",
+            ),
+            (
+                "src/lib.rs",
+                "use std::collections::HashMap;\n\npub struct LedgerTotals {\n    pub by_account: HashMap<String, i64>,\n}\n\nimpl LedgerTotals {\n    pub fn new() -> Self {\n        Self {\n            by_account: HashMap::new(),\n        }\n    }\n\n    pub fn add_entry(&mut self, account: &str, amount: i64) {\n        *self.by_account.entry(account.to_owned()).or_insert(0) += amount;\n    }\n}\n",
+            ),
+            (
+                "web/page.ts",
+                "import { useState } from \"react\";\n\nexport function LedgerPage(): number {\n  const [count, setCount] = useState(0);\n  setCount(count + 1);\n  return count;\n}\n",
+            ),
+            (
+                "tools/build/plan.py",
+                "def compile_release_plan():\n    return 1\n\n\nclass Planner:\n    def __init__(self, entries):\n        self.entries = entries\n\n    def rounded(self):\n        return round(sum(self.entries), 2)\n",
+            ),
+        ],
+        &[],
+    );
+    let repo = temp.path();
+    for task in [
+        "replace HashMap with BTreeMap in LedgerTotals",
+        "use an OrderedDict in post_totals",
+        "make build_parser use ArgumentParser subcommands",
+        "fix the useState call in LedgerPage",
+        "make the by_account field private in LedgerTotals",
+        "rename setCount in LedgerPage",
+        "use or_insert_with instead of or_insert in add_entry",
+        "pass dry_run from build_parser args to run_release",
+        "update the GitHub link in post_totals docstring",
+        "add a reconcile_accounts function to app/ledger.py",
+        "rename post_totals to post_ledger_totals",
+    ] {
+        assert_task_reaches_no_pruned_source(repo, task);
+    }
+    assert_task_reaches_pruned_source(
+        repo,
+        "fix Planner rounding in settle_day",
+        "tools/build",
+        false,
+    );
+    assert_task_reaches_pruned_source(
+        repo,
+        "fix compile_release_plan ordering",
+        "tools/build",
+        false,
+    );
+    // A path under the repository root names the directory; a URL holding its path does not.
+    let absolute = format!(
+        "what does {} return",
+        repo.canonicalize()
+            .unwrap()
+            .join("tools/build/plan.py")
+            .display()
+    );
+    assert_task_reaches_pruned_source(repo, &absolute, "tools/build", true);
+    assert_task_reaches_no_pruned_source(
+        repo,
+        "the CI page https://ci.example.com/logs?path=tools/build/plan.py shows run_release failing",
+    );
+}
+
+/// #679 for C#: names that only the undeclared `tools/build/` defines, one type per file as C#
+/// code usually is. Indexed `Poster.cs` uses `BuildPlan` as a parameter type after a namespace
+/// `using`, and `StepFormatter` and `RollupWriter` through a `using static` and an alias whose
+/// namespace is the directory; `SettleQueue` it spells only in text. Each is tied to the
+/// directory by the file Git tracks there under its name, without reading that file, so each
+/// task must point at the directory, `SettleQueue` included: its definition is there whatever
+/// the selection says about it. A library type the selection uses (`StringBuilder`) has no
+/// such file and stays silent.
+#[test]
+fn a_csharp_type_named_after_a_tracked_file_in_a_pruned_dir_points_at_it() {
+    let temp = pruned_source_fixture(
+        &[
+            (
+                "src/Ledger/Poster.cs",
+                "using System.Text;\nusing Tools.Build;\nusing static Tools.Build.StepFormatter;\nusing Rollup = Tools.Build.RollupWriter;\n\nnamespace Ledger;\n\npublic static class Poster\n{\n    public static int Steps(BuildPlan plan) => plan.Steps.Count;\n\n    public static string Summary(int count) => $\"{Pad(count)} steps\";\n\n    public static string Folder() => @\"C:\\ledger\\\" + Rollup.Header;\n\n    // SettleQueue is drained by the nightly job.\n    public static string Banner() => new StringBuilder(\"{{SettleQueue}}\").ToString();\n}\n",
+            ),
+            (
+                "tools/build/BuildPlan.cs",
+                "namespace Tools.Build;\n\npublic class BuildPlan\n{\n    public System.Collections.Generic.List<string> Steps { get; } = new();\n}\n",
+            ),
+            (
+                "tools/build/StepFormatter.cs",
+                "namespace Tools.Build;\n\npublic static class StepFormatter\n{\n    public static string Pad(int count) => count.ToString();\n}\n",
+            ),
+            (
+                "tools/build/RollupWriter.cs",
+                "namespace Tools.Build;\n\npublic static class RollupWriter\n{\n    public const string Header = \"rollup\";\n}\n",
+            ),
+            (
+                "tools/build/SettleQueue.cs",
+                "namespace Tools.Build;\n\npublic class SettleQueue\n{\n}\n",
+            ),
+        ],
+        &[],
+    );
+    let repo = temp.path();
+    for task in [
+        "add a step limit to BuildPlan",
+        "make StepFormatter pad counts to four digits",
+        "make RollupWriter write a dated header",
+        "fix SettleQueue so it drains in order",
+    ] {
+        assert_task_reaches_pruned_source(repo, task, "tools/build", false);
+    }
+    assert_task_reaches_no_pruned_source(repo, "replace the StringBuilder in Poster.Banner");
+}
+
+/// The files of a pruned `tools/build/` crowded with common file names, as a vendored or
+/// stray-`.git` tree often is: `config.py`, `utils.py`, `path.py` and the rest, data and prose
+/// files beside them, and `plan.py`, which defines `Planner`, `ReleaseWindow` and
+/// `compile_release_plan`. Indexed code imports `Path`, `PurePath` and `Logger` from the
+/// standard library, `Planner` and `compile_release_plan` from `tools/build/plan.py`, and the
+/// module itself under an alias. It also defines `settleQueue`, while `tools/build/` holds a
+/// `settle_queue.py`.
+fn common_file_names_fixture() -> tempfile::TempDir {
+    let mut files = vec![
+        (
+            "app/ledger.py",
+            "from tools.build.plan import compile_release_plan\n\n\ndef post_totals(entries):\n    \"\"\"Post totals for each ledger entry.\"\"\"\n    return sum(entries)\n\n\ndef run_release():\n    return compile_release_plan()\n",
+        ),
+        (
+            "app/settle.py",
+            "import os\nfrom pathlib import Path, PurePath\nfrom logging import Logger\n\nfrom tools.build.plan import Planner\n\n\ndef settle_day(entries):\n    planner = Planner(entries)\n    out = Path(os.path.join(\"out\", \"settle.txt\"))\n    out.write_text(str(PurePath(out).name))\n    return planner.rounded()\n\n\ndef load_settings(log: Logger):\n    log.info(\"loading\")\n    return {}\n",
+        ),
+        (
+            "app/close.py",
+            "import tools.build.plan as planmod\n\n\ndef close_day(entries):\n    window = planmod.ReleaseWindow(entries)\n    return window.bounds()\n",
+        ),
+        ("app/main.py", "def main():\n    return 0\n"),
+        (
+            "web/page.ts",
+            "export function LedgerPage(): number {\n  return 1;\n}\n\nexport function settleQueue(items: number[]): number[] {\n  return items;\n}\n",
+        ),
+        (
+            "tools/build/plan.py",
+            "def compile_release_plan():\n    return 1\n\n\nclass Planner:\n    def __init__(self, entries):\n        self.entries = entries\n\n    def rounded(self):\n        return round(sum(self.entries), 2)\n\n\nclass ReleaseWindow:\n    def __init__(self, entries):\n        self.entries = entries\n\n    def bounds(self):\n        return (0, len(self.entries))\n",
+        ),
+        ("tools/build/README.md", "# build\n"),
+        ("tools/build/package.json", "{\"name\": \"x\"}\n"),
+        ("tools/build/settings.yaml", "a: 1\n"),
+        ("tools/build/release.txt", "notes\n"),
+        ("tools/build/index.ts", "export const x = 1;\n"),
+        ("tools/build/settle_queue.py", "X = 1\n"),
+        ("tools/build/pure_path.py", "X = 1\n"),
+        ("tools/build/github.py", "X = 1\n"),
+    ];
+    let common = [
+        "config", "utils", "path", "logger", "main", "test", "windows", "version",
+    ]
+    .map(|name| format!("tools/build/{name}.py"));
+    files.extend(common.iter().map(|path| (path.as_str(), "X = 1\n")));
+    pruned_source_fixture(&files, &[])
+}
+
+/// #679: a file under the pruned directory named after a single word (`config.py` for
+/// `Config`), or named after a name the selection imports from elsewhere (`pure_path.py` for
+/// `pathlib.PurePath`), or after a name the index defines in another case (`settle_queue.py`
+/// beside an indexed `settleQueue`), or a file whose name runs a compound name's words together
+/// (`github.py` for `GitHub`), or a data or prose file named after it (`README.md`,
+/// `package.json`, `settings.yaml`, `release.txt`), ties nothing: each task stays silent and
+/// keeps the confidence it had without the directory. A single word imported from the
+/// directory (`Planner`, also as the task's first word) and a name used through a module alias
+/// (`planmod.ReleaseWindow`) are tied.
+#[test]
+fn a_common_file_name_in_a_pruned_dir_ties_no_task_name() {
+    let temp = common_file_names_fixture();
+    let repo = temp.path();
+    for task in [
+        "use Path instead of os.path in settle_day",
+        "pass a Logger into load_settings",
+        "fix the Index page title in LedgerPage",
+        "move the helpers in post_totals into Utils",
+        "fix Config loading in post_totals",
+        "make Main return nonzero from settle_day",
+        "add a Test for settle_day",
+        "fix the Windows path handling in settle_day",
+        "bump the Version string in post_totals",
+        "update the Readme section for settle_day",
+        "update the Package name used by settle_day",
+        "fix the Settings lookup in load_settings",
+        "fix the Release notes generator in run_release",
+        "use PurePath for the out name in settle_day",
+        "make SettleQueue keep insertion order",
+        "update the GitHub link in post_totals docstring",
+    ] {
+        assert_task_reaches_no_pruned_source(repo, task);
+    }
+    for task in [
+        "fix Planner rounding in settle_day",
+        "Planner rounds wrong in settle_day",
+        "fix compile_release_plan ordering",
+        "fix ReleaseWindow bounds in close_day",
+    ] {
+        assert_task_reaches_pruned_source(repo, task, "tools/build", false);
+    }
+}
+
+/// #679, the same rule at the root: an undeclared `build/` holding `config.py`, `utils.py`,
+/// `path.py` and a `README.md`, beside indexed code that imports `Path` from `pathlib`. No task
+/// is linked to the directory, and those naming a function keep the `safe_to_start` verdict
+/// they have without it.
+#[test]
+fn a_root_build_dir_of_common_file_names_leaves_preflight_safe() {
+    let temp = pruned_source_fixture(
+        &[
+            ("app/__init__.py", ""),
+            (
+                "app/settings.py",
+                "from pathlib import Path\n\n\ndef load_settings(root):\n    \"\"\"Read settings from the root directory.\"\"\"\n    path = Path(root) / \"settings.toml\"\n    return path.read_text()\n",
+            ),
+            (
+                "app/test_settings.py",
+                "from app.settings import load_settings\n\n\ndef test_load_settings(tmp_path):\n    (tmp_path / \"settings.toml\").write_text(\"a = 1\")\n    assert load_settings(tmp_path) == \"a = 1\"\n",
+            ),
+            ("build/README.md", "# build\n"),
+            ("build/config.py", "X = 1\n"),
+            ("build/path.py", "X = 1\n"),
+            ("build/utils.py", "X = 1\n"),
+        ],
+        &[],
+    );
+    let repo = temp.path();
+    let status = status_json(repo);
+    assert_eq!(status["coverage"]["pruned"][0]["path"], "build", "{status}");
+    assert_eq!(
+        status["coverage"]["pruned"][0]["reason"],
+        "undeclared_build_dir"
+    );
+    for task in [
+        "use Path for the root in load_settings",
+        "fix Config parsing in load_settings",
+        "move load_settings into Utils",
+    ] {
+        assert_task_reaches_no_pruned_source(repo, task);
+        assert_eq!(preflight_verdict(repo, task), "safe_to_start", "{task}");
+    }
+    // Too little evidence to start on, directory or not, but the README ties nothing to it.
+    assert_task_reaches_no_pruned_source(repo, "document load_settings in the Readme");
+}
+
+/// The verdict `ok preflight` gives `task`.
+fn preflight_verdict(repo: &std::path::Path, task: &str) -> String {
+    let out = run({
+        let mut command = ok();
+        command
+            .arg("--repo")
+            .arg(repo)
+            .arg("preflight")
+            .arg(task)
+            .arg("--format")
+            .arg("json");
+        command
+    });
+    let report: serde_json::Value = serde_json::from_str(&out).expect("preflight json");
+    report["verdict"].as_str().unwrap_or_default().to_owned()
+}
+
+/// #679 for C#: a library type the selection uses through a namespace `using`
+/// (`System.Threading.Tasks.Task`, `Microsoft.Extensions.Logging`'s logger) is a single word,
+/// so the `Task.cs` and `Logger.cs` a pruned `tools/build/` holds tie nothing to it. The
+/// compound `SettleQueue`, named after `tools/build/SettleQueue.cs`, still is.
+#[test]
+fn a_csharp_library_type_is_not_tied_by_a_pruned_file_of_its_name() {
+    let temp = pruned_source_fixture(
+        &[
+            (
+                "src/Ledger/Sender.cs",
+                "using System.Threading.Tasks;\nusing Microsoft.Extensions.Logging;\n\nnamespace Ledger;\n\npublic sealed class Sender\n{\n    private readonly ILogger<Sender> _log;\n\n    public Sender(ILogger<Sender> log) => _log = log;\n\n    public async Task SendAsync(string body)\n    {\n        _log.LogInformation(\"sending {Body}\", body);\n        await Task.Delay(10);\n    }\n}\n",
+            ),
+            (
+                "src/Ledger/Poster.cs",
+                "using Tools.Build;\n\nnamespace Ledger;\n\npublic static class Poster\n{\n    // SettleQueue is drained by the nightly job.\n    public static int Count() => 1;\n}\n",
+            ),
+            (
+                "tools/build/Task.cs",
+                "namespace Tools.Build;\n\npublic class Task\n{\n}\n",
+            ),
+            (
+                "tools/build/Logger.cs",
+                "namespace Tools.Build;\n\npublic class Logger\n{\n}\n",
+            ),
+            (
+                "tools/build/SettleQueue.cs",
+                "namespace Tools.Build;\n\npublic class SettleQueue\n{\n}\n",
+            ),
+        ],
+        &[],
+    );
+    let repo = temp.path();
+    for task in [
+        "replace Task.Delay in SendAsync with a timer",
+        "log through the Logger in SendAsync",
+    ] {
+        assert_task_reaches_no_pruned_source(repo, task);
+    }
+    assert_task_reaches_pruned_source(
+        repo,
+        "fix SettleQueue so it drains in order",
+        "tools/build",
+        false,
+    );
+}
+
+/// #679 for Go: an import ties a name only when its path is the module path from `go.mod`
+/// followed by the pruned directory's path. `example.com/ledger/internal/legacy`, used as
+/// `legacy.Settle`, ties `Settle` to the stray-`.git` `internal/legacy/`. A third-party path
+/// ending in `tools/…` (`golang.org/x/tools/go/packages`) and the standard library's `go/build`
+/// lie under no pruned directory, though `tools/` and `build/` are pruned, so `Config`,
+/// `NeedFiles` and `Import` stay silent.
+#[test]
+fn a_go_import_ties_a_name_only_through_the_module_path() {
+    let temp = pruned_source_fixture(
+        &[
+            ("go.mod", "module example.com/ledger\n\ngo 1.22\n"),
+            (
+                "cmd/ledger/main.go",
+                "package main\n\nimport (\n\t\"fmt\"\n\t\"go/build\"\n\n\t\"example.com/ledger/internal/legacy\"\n\t\"golang.org/x/tools/go/packages\"\n)\n\n// resolveDir finds the source directory of an import path.\nfunc resolveDir(path string) (string, error) {\n\tpkg, err := build.Import(path, \".\", build.FindOnly)\n\tif err != nil {\n\t\treturn \"\", err\n\t}\n\treturn pkg.Dir, nil\n}\n\n// listPackages loads the packages matching a pattern.\nfunc listPackages(pattern string) ([]string, error) {\n\tcfg := &packages.Config{Mode: packages.NeedName | packages.NeedFiles}\n\tpkgs, err := packages.Load(cfg, pattern)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\tnames := make([]string, 0, len(pkgs))\n\tfor _, p := range pkgs {\n\t\tnames = append(names, p.Name)\n\t}\n\treturn names, nil\n}\n\n// settleAll settles every day through the legacy settler.\nfunc settleAll(days []int) int {\n\ttotal := 0\n\tfor _, day := range days {\n\t\ttotal += legacy.Settle(day)\n\t}\n\treturn total\n}\n\nfunc main() {\n\tdir, _ := resolveDir(\"fmt\")\n\tfmt.Println(dir)\n\tnames, _ := listPackages(\"./...\")\n\tfmt.Println(names, settleAll(nil))\n}\n",
+            ),
+            (
+                "internal/legacy/legacy.go",
+                "package legacy\n\n// Settle rounds one day.\nfunc Settle(day int) int { return day }\n",
+            ),
+            ("tools/tools.go", "package tools\n\nfunc Gen() int { return 1 }\n"),
+            ("build/gen.go", "package build\n\nfunc Gen() int { return 1 }\n"),
+        ],
+        &["internal/legacy", "tools", "build"],
+    );
+    let repo = temp.path();
+    let status = status_json(repo);
+    let pruned = status["coverage"]["pruned"]
+        .as_array()
+        .expect("pruned")
+        .iter()
+        .map(|dir| dir["path"].as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    for dir in ["internal/legacy", "tools", "build"] {
+        assert!(pruned.iter().any(|path| path == dir), "{dir}: {status}");
+    }
+    assert_task_reaches_pruned_source(
+        repo,
+        "make Settle round half up in settleAll",
+        "internal/legacy",
+        false,
+    );
+    for task in [
+        "handle Config errors in listPackages",
+        "pass NeedFiles to Load in listPackages",
+        "resolve Import paths in resolveDir",
+    ] {
+        assert_task_reaches_no_pruned_source(repo, task);
+    }
+}
+
+/// #679: the evidence is read in the repository queried, not at the root the index recorded.
+/// A checkout copied with its index, where `tools/build/settle_queue.py` has since been deleted
+/// and the deletion committed, ties nothing to `tools/build/`, while the original checkout
+/// still does.
+#[test]
+fn pruned_source_evidence_is_read_in_the_queried_checkout() {
+    let temp = pruned_source_fixture(
+        &[
+            (
+                "app/settle.py",
+                "def settle_day(entries):\n    return sum(entries)\n",
+            ),
+            ("tools/build/settle_queue.py", "X = 1\n"),
+            ("tools/build/plan.py", "Y = 2\n"),
+        ],
+        &[],
+    );
+    let original = temp.path();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let copy = elsewhere.path().join("copy");
+    let status = Command::new("cp")
+        .arg("-R")
+        .arg(original)
+        .arg(&copy)
+        .status()
+        .unwrap();
+    assert!(status.success(), "cp -R");
+    fs::remove_file(copy.join("tools/build/settle_queue.py")).unwrap();
+    commit_all(&copy, "drop the settle queue");
+
+    let task = "make SettleQueue drain in order in settle_day";
+    assert_task_reaches_pruned_source(original, task, "tools/build", false);
+    assert_task_reaches_no_pruned_source(&copy, task);
+}
+
 /// The human surfaces print the gap beside the coverage summary. Without this, a refactor
 /// collapsing the coverage print back into a single `summary_line()` call passes fmt, clippy,
 /// every test and every snapshot family, and the defect returns silently: the summary ratio is

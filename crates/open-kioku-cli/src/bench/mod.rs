@@ -1778,7 +1778,8 @@ fn run_workflow_bench(args: WorkflowBenchArgs) -> anyhow::Result<WorkflowBenchRe
     };
     let planner = PlanEngine::new(&store as &dyn OkStore)
         .with_search_index(search_index.as_ref().map(|idx| idx as &dyn SearchIndex))
-        .with_history_store(Some(&store));
+        .with_history_store(Some(&store))
+        .with_repository_root(Some(&repo));
     let verifier = ChangeVerifier::new(&store as &dyn OkStore)
         .with_search_index(search_index.as_ref().map(|idx| idx as &dyn SearchIndex));
     let limit = args.limit.clamp(1, 100);
@@ -2186,7 +2187,8 @@ fn run_contract_bench(args: ContractBenchArgs) -> anyhow::Result<ContractBenchRe
         };
         let planner = PlanEngine::new(&store as &dyn OkStore)
             .with_search_index(search_index.as_ref().map(|idx| idx as &dyn SearchIndex))
-            .with_history_store(Some(&store));
+            .with_history_store(Some(&store))
+            .with_repository_root(Some(&temp_repo.path));
         let generation_started = Instant::now();
         let plan = workflow_plan(
             &temp_repo.path,
