@@ -16,12 +16,31 @@ pub struct SymbolIndex {
     pub by_file_scope_name: HashMap<(FileId, ScopeId, String), SmallVec<[SymbolId; 2]>>,
     pub by_module: HashMap<ModuleId, Vec<SymbolId>>,
     pub by_parent: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Every C# namespace the repository declares a part of, by qualified name with each of its
+    /// enclosing namespaces: `Acme` and `Acme::Ledger` for `namespace Acme.Ledger`.
+    pub csharp_namespaces: HashSet<String>,
+    /// The C# static classes of files the parser read by pattern only, with the namespace each
+    /// is declared in: their members were not read, so each may declare extension methods of
+    /// any name. A class is static when any of its parts says so; a nested class cannot declare
+    /// extension methods and is left out.
+    pub csharp_unread_types: Vec<(SymbolId, String)>,
 }
 
 impl SymbolIndex {
     pub fn build(symbols: Vec<Symbol>) -> Self {
         let mut index = Self::default();
         for sym in symbols {
+            if sym.language == open_kioku_core::Language::CSharp && sym.kind == SymbolKind::Package
+            {
+                let mut prefix = String::new();
+                for level in sym.qualified_name.split("::") {
+                    if !prefix.is_empty() {
+                        prefix.push_str("::");
+                    }
+                    prefix.push_str(level);
+                    index.csharp_namespaces.insert(prefix.clone());
+                }
+            }
             index
                 .by_name
                 .entry(sym.name.clone())
@@ -93,6 +112,45 @@ impl SymbolIndex {
             values.sort_by(|left, right| left.0.cmp(&right.0));
             values.dedup();
         }
+        let mut unread = index
+            .by_id
+            .values()
+            .filter(|symbol| {
+                symbol.language == open_kioku_core::Language::CSharp
+                    && symbol.kind == SymbolKind::Class
+                    && symbol.provenance == open_kioku_core::EvidenceSourceType::Heuristic
+            })
+            .filter_map(|symbol| {
+                let namespace = symbol
+                    .qualified_name
+                    .rsplit_once("::")
+                    .map_or("", |(qualifier, _)| qualifier);
+                let nested = index.by_qualified.get(namespace).is_some_and(|ids| {
+                    ids.iter().any(|id| {
+                        index.by_id.get(id).is_some_and(|outer| {
+                            matches!(outer.kind, SymbolKind::Class | SymbolKind::Interface)
+                        })
+                    })
+                });
+                let says_static = |id: &SymbolId| {
+                    index.by_id.get(id).is_some_and(|part| {
+                        part.signature.as_deref().is_some_and(|signature| {
+                            signature
+                                .split(|c: char| c.is_whitespace() || c == '<' || c == ':')
+                                .take_while(|word| *word != part.name)
+                                .any(|word| word == "static")
+                        })
+                    })
+                };
+                let is_static = index
+                    .by_qualified
+                    .get(&symbol.qualified_name)
+                    .is_some_and(|ids| ids.iter().any(says_static));
+                (!nested && is_static).then(|| (symbol.id.clone(), namespace.to_string()))
+            })
+            .collect::<Vec<_>>();
+        unread.sort_by(|left, right| left.0 .0.cmp(&right.0 .0));
+        index.csharp_unread_types = unread;
         index
     }
 

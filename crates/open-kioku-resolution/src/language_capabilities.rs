@@ -159,8 +159,12 @@ pub fn semantic_capabilities_for(language: &Language) -> Option<LanguageSemantic
         ],
         // C# calls are proven inside a type (a bare or `this.` call to a member of the same
         // declaration), through a receiver whose declared or constructed type resolves, and to
-        // a constructor. A type's name is resolved through the enclosing types and namespaces
-        // and the file's `using` directives. A call through a bare type name (`Tools.Run()`) is
+        // a constructor. A type's name is resolved through the enclosing types, the nested types
+        // their bases declare, the enclosing namespaces and the file's `using` directives, a
+        // qualified name through its qualifier. No argument is read, so a call is left unproven
+        // where another method of its name may be the overload C# binds: a base's of another
+        // signature, another `partial` part's, one a base outside the repository may declare,
+        // or `System.Object`'s. A call through a bare type name (`Tools.Run()`) is
         // not read as static, since a property may carry the name; an extension method, a
         // `using static` member, a `global using` and a project file's implicit usings are not
         // resolved, nor is `base.M()` through a base declared in another file.

@@ -117,7 +117,8 @@ pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
                 module_id: None,
                 parent_symbol_id: None,
                 scope_id: None,
-                signature: None,
+                // The header as written up to the name, so its modifiers (`static`) are known.
+                signature: Some(captures[0].trim().to_string()),
                 visibility: Visibility::Unknown,
                 alias_of: None,
             });
@@ -385,6 +386,22 @@ mod tests {
                 ("Acme::Fall::Host::Inner".to_string(), SymbolKind::Class, 17),
                 ("Acme::Fall::After".to_string(), SymbolKind::Class, 20),
             ]
+        );
+    }
+
+    #[test]
+    fn a_types_header_is_kept_as_its_signature() {
+        // Resolution reads `static` from it: only a static class declares extension methods.
+        let found = symbols(
+            &file(),
+            "namespace Acme;\n[Tagged] public static partial class StoreExtensions\n{\n    void Broken() { if (x { }\n}\n",
+        );
+        assert_eq!(
+            found
+                .iter()
+                .map(|symbol| symbol.signature.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("[Tagged] public static partial class StoreExtensions")]
         );
     }
 

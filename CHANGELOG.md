@@ -5,6 +5,21 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- C# edges are proven only to the declaration C# binds (#712). Before, some were proven to another one:
+  - A qualified type name (`Vendor.Logging.ILogger`, `Diagnostics.ILogger`, `global::Acme.Entry`) was read as its last name, so a type outside the repository was proven to be the repository's `ILogger`, for a type use, a call through it, a `new` and a base list. Its qualifier is now resolved first: through the enclosing namespaces and types, then the file's aliases and `using` directives. A qualifier that leads outside the repository proves nothing.
+  - A type inside a derived type now reaches the nested types its bases declare (not a `private` one) before the enclosing namespaces: `Entry` in `Ledger : Book` is `Book.Entry`. Where a base lies outside the repository, the name is left unresolved.
+  - A local whose type is not read (`foreach`, pattern, `catch`, `out var`, query and implicitly typed lambda variables, and a parameter or property of a predefined, array or tuple type) now hides a field of its name, so a call through it is no longer proven through the field's type.
+  - A base list entry extends a class and implements an interface by the declaration it names, and an interface extends its base interfaces. A class `IOBuffer` was implemented and an interface `Ledger` extended, by the `I` prefix.
+  - A method of a C# 14 extension block (`extension(IStore store) { public void Save(string key, int copies) { } }`) is an extension method: `store.Save("a", 2)` was proven to the instance method `IStore.Save(string)`. Such a call is now unproven, as one beside an extension method written with `this` already was.
+  - A file the parser reads by pattern only (`ok status` names them) keeps its types but not their members, so a static class there may declare extension methods of any name. A call through a receiver is no longer proven where such a class's namespace encloses the call or a file opens it, and a member found below a base declared in such a file is not proven either. A type read by pattern now keeps its header up to its name as its `signature` (it had none), which says whether it is `static`. `this.M()` is unproven beside an extension method `M`, as `x.M()` was.
+  - A method call is no longer proven while another method of its name that member lookup reaches may be the overload C# chooses, since no argument is read: a base method of another signature (an `override Write(char)` hides only `Write(char)`), another part's of a `partial` type (a declaration of the same name that is not `partial` is another type, such as another project's, and costs nothing), one a base class outside the repository may declare, and `System.Object`'s (`Equals`, `GetHashCode`, `ToString`). A base list naming only a well-known base-library interface (`IDisposable`, `IEquatable<T>`, ...) is not counted as an outside base class.
+  - A nested type's bare call reads what the nested type inherits before the type around it: `Validate()` in `Form.Field : Rules` is `Rules.Validate`, never the outer `Form.Validate`. A bare call to a delegate field, property or event is no longer a CALLS edge to it.
+  - `PARSER_SEMANTICS_VERSION` is now `tier1-parser-semantics-v27` and `RELATIONSHIP_RESOLVER_SEMANTICS_VERSION` `ri3-relationship-resolver-v46` (v25, v26 and v45 are left to open changes), so an existing index reports `RebuildRequired` until `ok index`. The relationship benchmark gains C# (`RelationshipBenchLanguage::CSharp`) and 14 C# cases.
+
 ## [5.0.0] — 2026-11-12
 
 Upgrading from 4.0.0, in the order to do it:

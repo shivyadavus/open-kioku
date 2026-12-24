@@ -12,8 +12,8 @@ use crate::rust_methods::{
 };
 use open_kioku_core::{
     Binding, CallSite, Confidence, EvidenceSourceType, FileId, FileRange, GraphEdgeType, Language,
-    LineRange, RelationshipProof, RelationshipProofKind, ScopeId, ScopeKind, Symbol, SymbolId,
-    SymbolKind,
+    LineRange, ReceiverKind, RelationshipProof, RelationshipProofKind, ScopeId, ScopeKind, Symbol,
+    SymbolId, SymbolKind,
 };
 use open_kioku_semantic_model::{ConfiguredImportTargets, ImportBinding};
 use std::collections::BTreeMap;
@@ -1643,8 +1643,31 @@ fn type_member_outcome(
     }
 
     let mut direct_targets = Vec::new();
+    let mut doubt = None::<String>;
+    let mut others = Vec::new();
     for type_id in &type_candidates {
-        direct_targets.extend(find_members_by_name(ctx, type_id, &call.callee_name));
+        let members = find_members_by_name(ctx, type_id, &call.callee_name);
+        if ctx.language == Language::CSharp {
+            if let Some((extra, reason)) = crate::csharp_lookup::member_doubt(
+                ctx.repository,
+                ctx.symbols,
+                ctx.inheritance,
+                type_id,
+                &call.callee_name,
+                &members,
+            ) {
+                others.extend(extra);
+                doubt.get_or_insert(reason);
+            }
+        }
+        direct_targets.extend(members);
+    }
+    if let Some(reason) = doubt {
+        // A method of the name a base or another part declares may be the one C# binds.
+        direct_targets.extend(others);
+        direct_targets.extend(csharp_extension_methods(ctx, &call.callee_name));
+        normalize_symbol_ids(&mut direct_targets);
+        return evaluate_doubtful_member_targets(call, ctx, direct_targets, &reason);
     }
     if ctx.language == Language::CSharp && !direct_targets.is_empty() {
         // `request.AddParameter("a", "b")` binds an extension method when no instance method
@@ -1652,6 +1675,23 @@ fn type_member_outcome(
         // repository declares an extension method of the name, it is a candidate beside the
         // member, and the call proves neither.
         direct_targets.extend(csharp_extension_methods(ctx, &call.callee_name));
+        // A constructor (`new Entry()`) is never an extension method.
+        let within =
+            crate::context::enclosing_qualified_name(ctx.scopes, ctx.symbols, &call.scope_id);
+        if let Some(reason) = (call.receiver_kind != ReceiverKind::Type)
+            .then(|| {
+                crate::csharp_lookup::unread_extension_doubt(
+                    ctx.repository,
+                    ctx.symbols,
+                    &within,
+                    &call.callee_name,
+                )
+            })
+            .flatten()
+        {
+            normalize_symbol_ids(&mut direct_targets);
+            return evaluate_doubtful_member_targets(call, ctx, direct_targets, &reason);
+        }
     }
     normalize_symbol_ids(&mut direct_targets);
     // A type imported through a module whose file configuration selects is the type of each file
@@ -1704,8 +1744,9 @@ fn type_member_outcome(
     evaluate_inherited_targets(call, ctx, inherited_targets)
 }
 
-/// The C# extension methods called `name`: static methods whose first parameter is `this`.
-fn csharp_extension_methods(ctx: &ResolutionContext<'_>, name: &str) -> Vec<SymbolId> {
+/// The C# extension methods called `name`: static methods whose first parameter is `this`, and
+/// the methods of a C# 14 extension block (`extension(Entry e) { public void Post() { } }`).
+pub(crate) fn csharp_extension_methods(ctx: &ResolutionContext<'_>, name: &str) -> Vec<SymbolId> {
     ctx.symbols
         .by_name
         .get(name)
@@ -1715,11 +1756,11 @@ fn csharp_extension_methods(ctx: &ResolutionContext<'_>, name: &str) -> Vec<Symb
             ctx.symbols.get(id).is_some_and(|symbol| {
                 symbol.language == Language::CSharp
                     && matches!(symbol.kind, SymbolKind::Method | SymbolKind::Function)
-                    && symbol.signature.as_deref().is_some_and(|signature| {
+                    && (symbol.signature.as_deref().is_some_and(|signature| {
                         signature.split_once('(').is_some_and(|(_, parameters)| {
                             parameters.trim_start().starts_with("this ")
                         })
-                    })
+                    }) || crate::csharp_lookup::is_extension_block_member(ctx.symbols, symbol))
             })
         })
         .cloned()
@@ -1962,6 +2003,44 @@ fn evaluate_unproven_member_targets(
     evaluate_candidates(&GraphEdgeType::Calls, candidates)
 }
 
+/// Members of a C# receiver type that member lookup may not bind, for `reason`: another method of
+/// the name may be the one overload resolution chooses. Each is kept with the containing-type
+/// proof only, which leaves it below authoritative.
+pub(crate) fn evaluate_doubtful_member_targets(
+    call: &CallSite,
+    ctx: &ResolutionContext<'_>,
+    targets: Vec<SymbolId>,
+    reason: &str,
+) -> ResolutionOutcome {
+    let candidate_count = targets.len();
+    let ambiguity = ambiguity_strings(&targets);
+    let candidates = targets
+        .into_iter()
+        .map(|target| {
+            let mut candidate = ResolutionCandidate::new(target.clone(), Confidence::High);
+            candidate.evidence.push(ResolutionEvidence {
+                kind: ResolutionEvidenceKind::TypedBinding,
+                source_type: EvidenceSourceType::TreeSitter,
+                file_range: call_file_range(call, ctx),
+                symbol_id: Some(target.clone()),
+                message: format!("member candidate left unproven: {reason}"),
+            });
+            candidate.proofs.push(call_site_proof(call, ctx, &target));
+            candidate.proofs.push(proof(
+                RelationshipProofKind::ContainingType,
+                "csharp_member_lookup_unsettled",
+                call,
+                ctx,
+                &target,
+                candidate_count,
+                &ambiguity,
+            ));
+            candidate
+        })
+        .collect();
+    evaluate_candidates(&GraphEdgeType::Calls, candidates)
+}
+
 pub(crate) fn evaluate_inherited_targets(
     call: &CallSite,
     ctx: &ResolutionContext<'_>,
@@ -2050,6 +2129,7 @@ pub(crate) fn collect_type_candidate_set(
             targets: crate::context::csharp_types_named(
                 ctx.repository,
                 ctx.symbols,
+                Some(ctx.inheritance),
                 ctx.file_id,
                 &within,
                 type_name,

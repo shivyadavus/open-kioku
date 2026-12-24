@@ -205,7 +205,17 @@ pub const PROJECT_RESOLVER_SEMANTICS_VERSION: &str = "project-resolver-v6";
 /// v44: a symbol-registry fact made by a name-only strategy (unique project name, suffix import
 /// reachability, fuzzy) records why it may name the wrong target in `AnalysisFact::ambiguity`;
 /// v43 facts recorded it only in their message, so their edges did not read as ambiguous.
-pub const RELATIONSHIP_RESOLVER_SEMANTICS_VERSION: &str = "ri3-relationship-resolver-v44";
+/// v46: a C# name is looked up as C# looks it up in four more places. A dotted type name
+/// resolves its qualifier first (`Vendor.Logging.ILogger` is no `ILogger` of an opened
+/// namespace); a type inside a derived type reaches the nested types its bases declare before
+/// the enclosing namespaces; a base list entry extends a class and implements an interface by
+/// the declaration it names, not by an `I` prefix; and a method call is not proven while
+/// another method of the name member lookup reaches may be the overload C# chooses: a base's
+/// method of another signature, another part's, one a base outside the repository may
+/// declare, an extension method (a C# 14 extension block's, or one a file read by pattern only
+/// may hold), or `System.Object`'s. A nested type's bare call reads what the type inherits
+/// before the type around it. v44 indexes hold the old edges. v45 is taken by an open change.
+pub const RELATIONSHIP_RESOLVER_SEMANTICS_VERSION: &str = "ri3-relationship-resolver-v46";
 pub const PROOF_POLICY_SEMANTICS_VERSION: &str = "ri3-proof-policy-v1";
 /// v2: the static `use`-syntax `IMPORTS` edge asserts a module binding only where the syntax
 /// proves one; a Rust in-crate item path carries none, and a glob names the module it opens.
@@ -292,7 +302,13 @@ pub const LANGUAGE_ADAPTER_SEMANTICS_VERSION: &str = "ri3-language-semantics-v1"
 /// names its locals, fields, parameters and properties bind with their types, its `using`
 /// directives and its base lists; a v23 index holds none of them, so resolves no C#
 /// relationship.
-pub const PARSER_SEMANTICS_VERSION: &str = "tier1-parser-semantics-v24";
+/// v27: a C# file binds every local it declares, typed or not: `foreach`, pattern, `out var`,
+/// `catch`, query and implicitly typed lambda variables, and parameters and properties of a
+/// predefined, array or tuple type; a v24 index leaves them out, so a call through one reads a
+/// field of its name. A C# type is recorded as written, qualifier included
+/// (`Vendor.Logging.ILogger`, `global::Acme.Entry`), for a binding, a `new` and a base list; a
+/// v24 index holds its last name only. v25 and v26 are taken by open changes.
+pub const PARSER_SEMANTICS_VERSION: &str = "tier1-parser-semantics-v27";
 
 /// Languages with a relationship adapter. C# joined with parser semantics v24.
 const TIER1_LANGUAGES: [&str; 7] = [

@@ -734,6 +734,29 @@ fn squeeze(text: &str) -> String {
     text.split_whitespace().collect()
 }
 
+/// A type as it is written, for resolution to look up the way C# does: the dotted path of its
+/// names without type arguments, `Acme.Ledger.Entry` of `Acme.Ledger.Entry<int>`, and `global::`
+/// kept in front of a name that starts at the global namespace. A name qualified by an extern
+/// alias (`Vendor::Entry`) keeps its `::`, which names no namespace resolution can reach. `None`
+/// for a type no declaration is named by: a predefined type, an array, a pointer or a tuple.
+fn type_path(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" | "generic_name" => simple_name(node, source),
+        "qualified_name" => Some(format!(
+            "{}.{}",
+            type_path(node.child_by_field_name("qualifier")?, source)?,
+            simple_name(node.child_by_field_name("name")?, source)?
+        )),
+        "alias_qualified_name" => Some(format!(
+            "{}::{}",
+            node.child_by_field_name("alias")?.utf8_text(source).ok()?,
+            simple_name(node.child_by_field_name("name")?, source)?
+        )),
+        "nullable_type" => type_path(node.named_child(0)?, source),
+        _ => None,
+    }
+}
+
 /// The last simple name of a type or member reference, without type arguments or a qualifier:
 /// `Entry` of `Acme.Ledger.Entry<int>`.
 fn simple_name(node: Node<'_>, source: &[u8]) -> Option<String> {
@@ -776,9 +799,15 @@ pub(crate) fn call(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Stri
                 _ => None,
             }
         }
+        // The type is looked up as written: `new Vendor.Logging.Logger()` is no `Logger` of a
+        // namespace the file opens.
         "object_creation_expression" => {
-            let name = simple_name(node.child_by_field_name("type")?, source)?;
-            Some((name.clone(), Some(name), true))
+            let written = node.child_by_field_name("type")?;
+            Some((
+                simple_name(written, source)?,
+                Some(type_path(written, source)?),
+                true,
+            ))
         }
         _ => None,
     }
@@ -786,17 +815,45 @@ pub(crate) fn call(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Stri
 
 /// The names a declaration binds, each with the type it declares (`None` for `var`) and the
 /// type its initializer constructs: a local or a field (`Entry e = new Entry()`), a parameter,
-/// and a property, which is read through like a field.
+/// and a property, which is read through like a field. A type is written as [`type_path`]
+/// reads it.
+///
+/// Every other local C# declares is bound too, with no type: a `foreach`, pattern, `out var`,
+/// `catch`, query or implicitly typed lambda variable, and a parameter or property of a
+/// predefined, array or tuple type. Such a name has no type to resolve a call through, but it
+/// hides a field or local of its name further out, which a call through it is not a call
+/// through (C# spec, "Simple names"). The binding stands where the declaration starts, in the
+/// scope around it; one whose scope ends sooner, such as a `foreach` variable's, then hides the
+/// outer name for the rest of that scope too, which leaves a call through it unproven rather
+/// than proven through the wrong declaration.
 pub(crate) fn bindings(
     node: Node<'_>,
     source: &[u8],
 ) -> Vec<(String, Option<String>, Option<String>)> {
     let type_text = |node: Node<'_>| {
         (node.kind() != "implicit_type")
-            .then(|| simple_name(node, source))
+            .then(|| type_path(node, source))
             .flatten()
     };
     let text = |node: Node<'_>| node.utf8_text(source).ok().map(str::to_string);
+    let untyped = |name: Option<String>| {
+        name.into_iter()
+            .filter(|name| !name.is_empty() && name != "_")
+            .map(|name| (name, None, None))
+            .collect::<Vec<_>>()
+    };
+    // The range variable of `let n = ..`, `join [T] e in ..` and `.. into g`: the first name the
+    // clause holds that is not its type; the names after it are expressions.
+    let range_variable = |node: Node<'_>| {
+        let written = node.child_by_field_name("type");
+        let mut cursor = node.walk();
+        let found = node
+            .named_children(&mut cursor)
+            .filter(|child| Some(*child) != written)
+            .find(|child| child.kind() == "identifier")
+            .and_then(text);
+        untyped(found)
+    };
     match node.kind() {
         "variable_declaration" => {
             let declared = node.child_by_field_name("type").and_then(type_text);
@@ -809,18 +866,57 @@ pub(crate) fn bindings(
                         .filter_map(|index| declarator.named_child(index))
                         .find(|value| value.kind() == "object_creation_expression")
                         .and_then(|value| value.child_by_field_name("type"))
-                        .and_then(|ty| simple_name(ty, source));
+                        .and_then(|ty| type_path(ty, source));
                     Some((name, declared.clone(), constructed))
                 })
                 .collect()
         }
         "parameter" | "property_declaration" => {
-            let name = node.child_by_field_name("name").and_then(text);
+            let Some(name) = node.child_by_field_name("name").and_then(text) else {
+                return Vec::new();
+            };
             let declared = node.child_by_field_name("type").and_then(type_text);
-            match (name, declared) {
-                (Some(name), Some(declared)) => vec![(name, Some(declared), None)],
-                _ => Vec::new(),
-            }
+            vec![(name, declared, None)]
+        }
+        // `x => ..`: the parameter of an implicitly typed lambda.
+        "implicit_parameter" => untyped(text(node)),
+        // `foreach (var item in ..)`; a deconstructing `foreach (var (a, b) in ..)` binds its
+        // names through the designation it holds.
+        "foreach_statement" => untyped(
+            node.child_by_field_name("left")
+                .filter(|left| left.kind() == "identifier")
+                .and_then(text),
+        ),
+        // `o is Draft d`, `case Draft { Open: true } d`, `var d`, `[.., var last]`, `out var d`,
+        // `out Draft d`, `catch (DraftError e)`, `from d in ..`, `let n = ..`, `join e in ..`,
+        // `.. into g`, and the names of a designation `var (a, b)`.
+        "declaration_pattern"
+        | "recursive_pattern"
+        | "var_pattern"
+        | "list_pattern"
+        | "declaration_expression"
+        | "catch_declaration"
+        | "from_clause"
+        | "parenthesized_variable_designation"
+        | "tuple_pattern" => {
+            let mut cursor = node.walk();
+            node.children_by_field_name("name", &mut cursor)
+                .filter(|name| name.kind() == "identifier")
+                .filter_map(text)
+                .filter(|name| !name.is_empty() && name != "_")
+                .map(|name| (name, None, None))
+                .collect()
+        }
+        "let_clause" | "join_clause" | "join_into_clause" => range_variable(node),
+        // A query continuation, `.. into g select g`, names its variable in the query itself.
+        "query_expression" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .filter(|child| child.kind() == "identifier")
+                .filter_map(text)
+                .filter(|name| !name.is_empty())
+                .map(|name| (name, None, None))
+                .collect()
         }
         _ => Vec::new(),
     }
@@ -850,7 +946,7 @@ pub(crate) fn using(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Str
     (!target.is_empty()).then_some((target, alias))
 }
 
-/// The types a declaration's base list names, in order, by simple name.
+/// The types a declaration's base list names, in order, as [`type_path`] writes them.
 pub(crate) fn bases(node: Node<'_>, source: &[u8]) -> Vec<String> {
     if node.kind() != "base_list" {
         return Vec::new();
@@ -858,11 +954,11 @@ pub(crate) fn bases(node: Node<'_>, source: &[u8]) -> Vec<String> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .filter_map(|child| match child.kind() {
-            "primary_constructor_base_type" => simple_name(
+            "primary_constructor_base_type" => type_path(
                 child.child_by_field_name("type").or(child.named_child(0))?,
                 source,
             ),
-            _ => simple_name(child, source),
+            _ => type_path(child, source),
         })
         .collect()
 }
@@ -916,9 +1012,10 @@ mod tests {
         assert_eq!(
             calls,
             vec![
-                // A constructor call is named after its type, whatever qualifies it.
+                // A constructor call is named after its type and reached through the type as
+                // written, qualifier and all.
                 ("Logger", Some("Logger"), ReceiverKind::Type),
-                ("Entry", Some("Entry"), ReceiverKind::Type),
+                ("Entry", Some("Acme.Model.Entry"), ReceiverKind::Type),
                 // A capitalised receiver may be a property: it is a value until resolved.
                 ("Create", Some("Entry"), ReceiverKind::Value),
                 ("Post", None, ReceiverKind::None),
@@ -946,8 +1043,10 @@ mod tests {
                 ("_log", Some("ILogger"), Some("Logger")),
                 ("Inner", Some("IClient"), None),
                 ("options", Some("Options"), None),
-                // A predefined type names no declaration.
-                ("a", None, Some("Entry")),
+                // A predefined type names no declaration, but the parameter still hides what
+                // shares its name.
+                ("n", None, None),
+                ("a", None, Some("Acme.Model.Entry")),
                 ("b", Some("Entry"), None),
                 ("entry", Some("Entry"), None),
             ]
@@ -987,6 +1086,54 @@ mod tests {
                 ("IClient", InheritanceKind::Implements, 1),
             ]
         );
+    }
+
+    /// Every local C# declares is bound, with no type where none is read, so that it hides a
+    /// field of its name; a type keeps the qualifier it is written with.
+    #[test]
+    fn every_local_is_bound_and_a_written_type_keeps_its_qualifier() {
+        let facts = parse(
+            "src/Desk.cs",
+            "namespace Acme;\npublic class Desk : Vendor.Web.Page, global::Acme.IDesk\n{\n    Vendor.Store store;\n    void Run(System.Collections.Generic.List<Draft> drafts, object o, int[] counts, (int, int) pair)\n    {\n        foreach (var item in drafts) { }\n        if (o is Draft d) { }\n        try { } catch (DraftError e) { }\n        Make(out var made);\n        drafts.ForEach(x => x.Save());\n        var q = from f in drafts let g = f join h in drafts on f equals h into j select j;\n        var ext = new Ext::Entry();\n    }\n}\n",
+        );
+        let bindings = facts
+            .bindings
+            .iter()
+            .map(|binding| {
+                (
+                    binding.name.as_str(),
+                    binding.declared_type.as_deref(),
+                    binding.inferred_type.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bindings,
+            vec![
+                ("store", Some("Vendor.Store"), None),
+                ("drafts", Some("System.Collections.Generic.List"), None),
+                ("o", None, None),
+                ("counts", None, None),
+                ("pair", None, None),
+                ("item", None, None),
+                ("d", None, None),
+                ("e", None, None),
+                ("made", None, None),
+                ("x", None, None),
+                ("q", None, None),
+                ("f", None, None),
+                ("g", None, None),
+                ("h", None, None),
+                ("j", None, None),
+                ("ext", None, Some("Ext::Entry")),
+            ]
+        );
+        let bases = facts
+            .inheritance
+            .iter()
+            .map(|site| site.parent_name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(bases, vec!["Vendor.Web.Page", "global::Acme.IDesk"]);
     }
 
     fn find<'a>(facts: &'a SyntaxFacts, qualified: &str) -> &'a Symbol {

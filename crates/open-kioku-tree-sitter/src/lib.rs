@@ -2734,8 +2734,9 @@ fn extract_inheritance(
                 for (order, parent_name) in
                     csharp::bases(node, source_bytes).into_iter().enumerate()
                 {
-                    // The syntax does not say which base is the class: by the convention the
-                    // whole ecosystem keeps, an interface is `I` and a capital.
+                    // The syntax does not say which base is the class. Resolution reads it from
+                    // the declaration the entry names; the `I` and capital convention only labels
+                    // an entry no declaration of the repository answers to.
                     let mut letters = parent_name.chars();
                     let interface = letters.next() == Some('I')
                         && letters.next().is_some_and(char::is_uppercase);

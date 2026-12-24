@@ -5,7 +5,7 @@ use crate::pipeline::{evaluate_candidates, ResolutionCandidate, ResolutionOutcom
 use crate::typed_calls::{configured_import_files, rust_configured_import_outcome};
 use open_kioku_core::{
     CallSite, Confidence, EvidenceSourceType, FileRange, GraphEdgeType, Language, LineRange,
-    RelationshipProof, RelationshipProofKind, SymbolId, SymbolKind,
+    RelationshipProof, RelationshipProofKind, ScopeKind, SymbolId, SymbolKind,
 };
 use open_kioku_semantic_model::ImportBindingRule;
 
@@ -22,6 +22,12 @@ pub(crate) fn resolve_bare_call_outcome(
         .is_some()
     {
         return evaluate_candidates(&GraphEdgeType::Calls, Vec::new());
+    }
+
+    if ctx.language == Language::CSharp {
+        if let Some(outcome) = csharp_bare_call_outcome(call, ctx) {
+            return outcome;
+        }
     }
 
     if let Some(candidates) = nearest_lexical_scope_candidates(call, ctx) {
@@ -228,6 +234,156 @@ pub(crate) fn resolve_bare_call_outcome(
     }
 
     evaluate_candidates(&GraphEdgeType::Calls, Vec::new())
+}
+
+/// A C# bare call, looked up as C# looks a simple name up (C# spec, "Simple names"): the local
+/// functions of the blocks around the call, then each enclosing type, innermost first, with what
+/// it inherits, before the type it is nested in. `Validate()` in a nested class deriving from
+/// `Rules` is `Rules.Validate`, never the outer type's `Validate`.
+///
+/// A type's own method of the name is proven unless another method member lookup reaches may be
+/// the one overload resolution binds (see `member_doubt`). An inherited one is a candidate, as
+/// for every language. A type whose base outside the repository may declare the name leaves
+/// whatever an enclosing type supplies unproven, and a field, property or event of the name is
+/// a delegate invoked, which is no method call. `None` when no scope supplies the name.
+fn csharp_bare_call_outcome(
+    call: &CallSite,
+    ctx: &ResolutionContext<'_>,
+) -> Option<ResolutionOutcome> {
+    let name = call.callee_name.as_str();
+    let mut doubt = None::<String>;
+    let mut current = Some(&call.scope_id);
+    let mut visited = std::collections::HashSet::new();
+    while let Some(id) = current {
+        if !visited.insert(id) {
+            break;
+        }
+        let scope = ctx.scopes.get(id);
+        let owner = scope
+            .filter(|scope| matches!(scope.kind, ScopeKind::Class | ScopeKind::Interface))
+            .and_then(|scope| scope.owner_symbol_id.as_ref())
+            .filter(|owner| {
+                ctx.symbols.get(owner).is_some_and(|symbol| {
+                    matches!(symbol.kind, SymbolKind::Class | SymbolKind::Interface)
+                })
+            });
+        let lexical = |targets: Vec<SymbolId>| {
+            evaluate_target_set(
+                call,
+                ctx,
+                targets,
+                Confidence::Exact,
+                ResolutionEvidenceKind::LexicalScope,
+                "lexical_scope",
+                "bare call candidate from nearest lexical scope",
+                &[RelationshipProofKind::SameScopeDefinition],
+            )
+        };
+        match owner {
+            Some(type_id) => {
+                let members = ctx
+                    .symbols
+                    .by_parent
+                    .get(type_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|member| {
+                        ctx.symbols.get(member).is_some_and(|symbol| {
+                            symbol.name == name
+                                && !matches!(symbol.kind, SymbolKind::Class | SymbolKind::Interface)
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut methods = members
+                    .iter()
+                    .filter(|member| {
+                        ctx.symbols.get(member).is_some_and(|symbol| {
+                            matches!(symbol.kind, SymbolKind::Method | SymbolKind::Function)
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if methods.is_empty() && !members.is_empty() {
+                    return Some(evaluate_candidates(&GraphEdgeType::Calls, Vec::new()));
+                }
+                if !methods.is_empty() {
+                    if let Some((others, reason)) = crate::csharp_lookup::member_doubt(
+                        ctx.repository,
+                        ctx.symbols,
+                        ctx.inheritance,
+                        type_id,
+                        name,
+                        &methods,
+                    ) {
+                        methods.extend(others);
+                        normalize_symbol_ids(&mut methods);
+                        return Some(crate::typed_calls::evaluate_doubtful_member_targets(
+                            call, ctx, methods, &reason,
+                        ));
+                    }
+                    return Some(match &doubt {
+                        Some(reason) => crate::typed_calls::evaluate_doubtful_member_targets(
+                            call, ctx, methods, reason,
+                        ),
+                        None => lexical(methods),
+                    });
+                }
+                let inherited =
+                    ctx.inheritance
+                        .inherited_member_candidates(type_id, name, ctx.symbols);
+                if !inherited.is_empty() {
+                    return Some(evaluate_target_set(
+                        call,
+                        ctx,
+                        inherited,
+                        Confidence::Exact,
+                        ResolutionEvidenceKind::InheritanceGraph,
+                        "implicit_self_inheritance_candidate",
+                        "inherited bare-call candidate retained without authoritative uniqueness",
+                        &[RelationshipProofKind::InheritanceBinding],
+                    ));
+                }
+                if doubt.is_none()
+                    && crate::csharp_lookup::base_chain(
+                        ctx.repository,
+                        ctx.symbols,
+                        ctx.inheritance,
+                        type_id,
+                    )
+                    .open
+                {
+                    doubt = Some(format!(
+                        "a base type outside the repository may declare a `{name}` C# finds before the enclosing type's"
+                    ));
+                }
+            }
+            None => {
+                let mut items = ctx
+                    .symbols
+                    .lookup_file_scope_name(ctx.file_id, id, name)
+                    .iter()
+                    .filter(|item| {
+                        ctx.symbols.get(item).is_some_and(|symbol| {
+                            matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method)
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !items.is_empty() {
+                    normalize_symbol_ids(&mut items);
+                    return Some(match &doubt {
+                        Some(reason) => crate::typed_calls::evaluate_doubtful_member_targets(
+                            call, ctx, items, reason,
+                        ),
+                        None => lexical(items),
+                    });
+                }
+            }
+        }
+        current = scope.and_then(|scope| scope.parent_id.as_ref());
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

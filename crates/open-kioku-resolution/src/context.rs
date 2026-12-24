@@ -687,18 +687,29 @@ fn enclosing_module_scope<'s>(scopes: &'s ScopeIndex, scope_id: &ScopeId) -> Opt
 /// type share one qualified name, as `Entry` and `Entry<T>` do) or when two opened namespaces
 /// each have one, which C# rejects as ambiguous.
 ///
+/// With `inheritance`, an enclosing type's level also holds the nested types it inherits, read
+/// right after its own (C# spec, "Namespace and type names"); where a base outside the repository
+/// may declare one of the name, nothing is returned. A dotted name is read as
+/// [`csharp_qualified_types`] reads it.
+///
 /// What this cannot see is left out, never guessed: a `global using` in another file, the
-/// implicit usings of a project file, a type nested in a base type, and a type of the name in an
-/// assembly the repository does not hold. The last can stand in the way only where C# itself
-/// would call the name ambiguous, or in a `using` written inside a namespace block, which binds
-/// tighter than the namespaces around it and is read here as if it stood at the top of the file.
+/// implicit usings of a project file, and a type of the name in an assembly the repository does
+/// not hold. The last can stand in the way only where C# itself would call the name ambiguous,
+/// or in a `using` written inside a namespace block, which binds tighter than the namespaces
+/// around it and is read here as if it stood at the top of the file.
 pub(crate) fn csharp_types_named(
     repository: &SemanticRepository,
     symbols: &SymbolIndex,
+    inheritance: Option<&InheritanceIndex>,
     file_id: &FileId,
     within: &str,
     name: &str,
 ) -> Vec<(SymbolId, bool)> {
+    if let Some(found) =
+        csharp_qualified_types(repository, symbols, inheritance, file_id, within, name)
+    {
+        return found;
+    }
     let is_type = |id: &SymbolId| {
         symbols.get(id).is_some_and(|symbol| {
             symbol.language == Language::CSharp
@@ -743,6 +754,21 @@ pub(crate) fn csharp_types_named(
         if !found.is_empty() {
             return found.into_iter().map(|id| (id, false)).collect();
         }
+        if let (Some(inheritance), false) = (inheritance, levels.is_empty()) {
+            match crate::csharp_lookup::inherited_nested_types(
+                repository,
+                symbols,
+                inheritance,
+                &levels.join("::"),
+                name,
+            ) {
+                crate::csharp_lookup::InheritedTypes::Found(found) => {
+                    return found.into_iter().map(|id| (id, false)).collect();
+                }
+                crate::csharp_lookup::InheritedTypes::Open => return Vec::new(),
+                crate::csharp_lookup::InheritedTypes::Absent => {}
+            }
+        }
         if levels.pop().is_none() {
             break;
         }
@@ -757,6 +783,118 @@ pub(crate) fn csharp_types_named(
         }
     }
     found
+}
+
+/// The C# types a dotted name (`Vendor.Logging.ILogger`, `global::Acme.Entry`) reaches from
+/// inside `within`, or `None` for a simple name.
+///
+/// C# resolves `N.I` by resolving `N` first and reading `I` as a member of what it names (C#
+/// spec, "Namespace and type names"). The first name is looked up outward like a simple name,
+/// but as a namespace or a type: the first enclosing type or namespace level that has a type or
+/// a namespace of it decides; then a `using` alias of it, then a type of it in a namespace the
+/// file opens. `global::` starts at the global namespace. A first name nothing in the repository
+/// answers to names something outside it, and reaches no type here; so does one an extern alias
+/// (`Vendor::Entry`) qualifies.
+pub(crate) fn csharp_qualified_types(
+    repository: &SemanticRepository,
+    symbols: &SymbolIndex,
+    inheritance: Option<&InheritanceIndex>,
+    file_id: &FileId,
+    within: &str,
+    name: &str,
+) -> Option<Vec<(SymbolId, bool)>> {
+    use crate::csharp_lookup::csharp_types_at;
+    let qualified = |path: &str| path.replace('.', "::");
+    let unique = |ids: Vec<SymbolId>, via_using: bool| {
+        let mut ids = ids;
+        ids.sort_by(|left, right| left.0.cmp(&right.0));
+        ids.dedup();
+        ids.into_iter()
+            .map(|id| (id, via_using))
+            .collect::<Vec<_>>()
+    };
+    if let Some(path) = name.strip_prefix("global::") {
+        return Some(unique(csharp_types_at(symbols, &qualified(path)), false));
+    }
+    if name.contains("::") {
+        return Some(Vec::new());
+    }
+    let (first, rest) = name.split_once('.')?;
+    let rest = qualified(rest);
+
+    let mut levels = within
+        .split("::")
+        .filter(|level| !level.is_empty())
+        .collect::<Vec<_>>();
+    loop {
+        let container = if levels.is_empty() {
+            first.to_string()
+        } else {
+            format!("{}::{first}", levels.join("::"))
+        };
+        if symbols.csharp_namespaces.contains(&container)
+            || !csharp_types_at(symbols, &container).is_empty()
+        {
+            return Some(unique(
+                csharp_types_at(symbols, &format!("{container}::{rest}")),
+                false,
+            ));
+        }
+        if let (Some(inheritance), false) = (inheritance, levels.is_empty()) {
+            match crate::csharp_lookup::inherited_nested_types(
+                repository,
+                symbols,
+                inheritance,
+                &levels.join("::"),
+                first,
+            ) {
+                crate::csharp_lookup::InheritedTypes::Found(owners) => {
+                    let found = owners
+                        .iter()
+                        .filter_map(|id| symbols.get(id))
+                        .flat_map(|owner| {
+                            csharp_types_at(symbols, &format!("{}::{rest}", owner.qualified_name))
+                        })
+                        .collect();
+                    return Some(unique(found, false));
+                }
+                crate::csharp_lookup::InheritedTypes::Open => return Some(Vec::new()),
+                crate::csharp_lookup::InheritedTypes::Absent => {}
+            }
+        }
+        if levels.pop().is_none() {
+            break;
+        }
+    }
+
+    // `using Log = Vendor.Logging;` then `Log.ILogger`.
+    let aliases = file_imports(repository, file_id, first)
+        .iter()
+        .filter(|binding| !binding.is_glob)
+        .collect::<Vec<_>>();
+    if !aliases.is_empty() {
+        let found = aliases
+            .iter()
+            .flat_map(|binding| {
+                csharp_types_at(
+                    symbols,
+                    &format!("{}::{rest}", qualified(&binding.source_module)),
+                )
+            })
+            .collect();
+        return Some(unique(found, true));
+    }
+    // `using Acme;` then `Outer.Inner`: a namespace opens its types, not its namespaces.
+    let found = file_imports(repository, file_id, GLOB_IMPORT_LOCAL_NAME)
+        .iter()
+        .flat_map(|binding| {
+            csharp_types_at(
+                symbols,
+                &format!("{}::{first}::{rest}", qualified(&binding.source_module)),
+            )
+        })
+        .collect();
+    Some(unique(found, true))
 }
 
 /// The qualified name of the declaration a scope is in: the nearest enclosing scope a symbol
