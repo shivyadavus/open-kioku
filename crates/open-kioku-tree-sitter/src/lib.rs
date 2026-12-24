@@ -117,6 +117,9 @@ pub fn parse_file(file: &File, content: &str) -> Result<SyntaxFacts> {
 
     walk(file, content, tree.root_node(), &mut ctx, &mut out);
     out.syntax_errors = syntax_errors;
+    if syntax_errors && file.language == Language::CSharp {
+        out.csharp_unread = Some(csharp::unread(tree.root_node(), content.as_bytes()));
+    }
     out.package_declaration = package_declaration(file, content, tree.root_node());
     if file.language == Language::Rust {
         let (opaque, names) = top_level_item_macros(content.as_bytes(), tree.root_node());

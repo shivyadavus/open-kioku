@@ -4122,6 +4122,81 @@ fn csharp_relationship_fixture(scenario: &str) -> Option<Vec<(PathBuf, String)>>
         "csharp_nested_type_inherits_before_outer" | "csharp_nested_type_reaches_outer_static" => {
             vec![("src/Form.cs", FORM)]
         }
+        // After `using Acme.Deep;`, `Log.ISink` is no `Acme.Deep.Log.ISink`: a namespace opens
+        // its types, not its namespaces.
+        "csharp_using_opens_no_child_namespace" => vec![
+            (
+                "src/Sinks.cs",
+                "namespace Acme.Deep.Log\n{\n    public interface ISink\n    {\n        void Emit();\n    }\n}\n",
+            ),
+            (
+                "src/App.cs",
+                "using Acme.Deep;\n\nnamespace Acme.App\n{\n    public class User\n    {\n        public void F(Log.ISink sink) { sink.Emit(); }\n    }\n}\n",
+            ),
+        ],
+        // A file read by pattern only declares `Send(this IPort, string, int)`, in scope through
+        // `using static`; it never writes `Ping` before `(`.
+        "csharp_pattern_read_extension_using_static" | "csharp_pattern_read_extension_name_scoped" => {
+            vec![
+                (
+                    "src/Port.cs",
+                    if scenario == "csharp_pattern_read_extension_using_static" {
+                        "using static Acme.Ext.PortExtensions;\n\nnamespace Other\n{\n    public interface IPort\n    {\n        void Send(string key);\n        void Ping(string key);\n    }\n\n    public class Caller\n    {\n        public void Run(IPort port) { port.Send(\"a\", 2); }\n    }\n}\n"
+                    } else {
+                        "using static Acme.Ext.PortExtensions;\n\nnamespace Other\n{\n    public interface IPort\n    {\n        void Send(string key);\n        void Ping(string key);\n    }\n\n    public class Caller\n    {\n        public void Run(IPort port) { port.Ping(\"a\"); }\n    }\n}\n"
+                    },
+                ),
+                (
+                    "src/PortExtensions.cs",
+                    "namespace Acme.Ext\n{\n    public static class PortExtensions\n    {\n        public static void Send(this Other.IPort port, string key, int copies)\n        {\n#if NET\n            if (copies > 0) {\n#else\n            if (copies < 0) {\n#endif\n            }\n        }\n    }\n}\n",
+                ),
+            ]
+        }
+        // A derived `Get(string)` hides no base `Get<T>(string)`.
+        "csharp_generic_arity_not_hidden" => vec![(
+            "src/Store.cs",
+            "namespace Acme;\n\npublic class Base\n{\n    public T Get<T>(string key) => default;\n}\n\npublic class Derived : Base\n{\n    public object Get(string key) => null;\n}\n\npublic class Caller\n{\n    public void Run(Derived d) { d.Get<int>(\"k\"); }\n}\n",
+        )],
+        // An extension method returning a tuple, or taking `ref this`, is an extension method.
+        "csharp_extension_tuple_return" | "csharp_extension_ref_this" => vec![(
+            "src/Port.cs",
+            if scenario == "csharp_extension_tuple_return" {
+                "namespace Acme;\n\npublic interface IPort\n{\n    void Ping(string key);\n}\n\npublic static class PortExtensions\n{\n    public static (int A, int B) Ping(this IPort port, string key, int copies) => (0, 0);\n}\n\npublic class Caller\n{\n    public void Run(IPort port) { port.Ping(\"a\", 2); }\n}\n"
+            } else {
+                "namespace Acme;\n\npublic struct Counter\n{\n    public void Bump(string label) { }\n}\n\npublic static class CounterExtensions\n{\n    public static void Bump(ref this Counter counter, int n) { }\n}\n\npublic class Caller\n{\n    public void Run(Counter counter) { counter.Bump(2); }\n}\n"
+            },
+        )],
+        // `Entry` in `L` and in `R` are two types: `R.Derived.Take(Entry)` hides no
+        // `L.Base.Take(Entry)`.
+        "csharp_same_text_other_parameter_type" => vec![(
+            "src/Types.cs",
+            "namespace L\n{\n    public class Entry { }\n\n    public class Base\n    {\n        public void Take(Entry e) { }\n    }\n}\n\nnamespace R\n{\n    public class Entry { }\n\n    public class Derived : L.Base\n    {\n        public void Take(Entry e) { }\n    }\n\n    public class Caller\n    {\n        public void Run(Derived d) { d.Take(null); }\n    }\n}\n",
+        )],
+        // `new Point()` binds a struct's parameterless constructor, `new Service(1)` a primary one.
+        "csharp_struct_parameterless_constructor" | "csharp_primary_constructor" => vec![(
+            "src/Make.cs",
+            if scenario == "csharp_struct_parameterless_constructor" {
+                "namespace Acme;\n\npublic struct Point\n{\n    public Point(int x) { }\n}\n\npublic class Maker\n{\n    public void Run() { var point = new Point(); }\n}\n"
+            } else {
+                "namespace Acme;\n\npublic class Service(int size)\n{\n    public Service(string name) : this(0) { }\n}\n\npublic class Maker\n{\n    public void Run() { var service = new Service(1); }\n}\n"
+            },
+        )],
+        // `Entry` inside `Box<Entry>` is the type parameter.
+        "csharp_type_parameter_named_like_type" => vec![(
+            "src/Box.cs",
+            "namespace Acme;\n\npublic class Entry { }\n\npublic class Box<Entry>\n{\n    public void Run(Entry e) { }\n}\n",
+        )],
+        // Recovery reads a part of `Store` as one error node, so its `Save(string, int)` is lost.
+        "csharp_syntax_error_hides_overload" => vec![
+            (
+                "src/Store.cs",
+                "namespace F1;\n\npublic partial class Store\n{\n    public void Save(string key) { }\n}\n\npublic class Caller\n{\n    public void Run(Store store) { store.Save(\"a\", 2); }\n}\n",
+            ),
+            (
+                "src/StoreSave.cs",
+                "namespace F1;\n\npublic delegate void Saved(Store store);\n\npublic partial class Store\n{\n    public void Save(string key, int copies) { }\n\n    internal static void Configure(Handler handler, Options options)\n    {\n#if NET\n        if (!Platform.IsBrowser()) {\n#endif\n        handler.UseCookies = false;\n        if (options.Credentials != null) handler.Credentials = options.Credentials;\n        if (options.Callback != null)\n            handler.Validate =\n                (request, cert) => options.Callback(request, cert);\n\n        if (options.Certificates != null) {\n            handler.Certificates.AddRange(options.Certificates);\n        }\n#if NET\n        }\n#endif\n        handler.AllowAutoRedirect = false;\n\n#if NET\n        if (!Platform.IsBrowser() && !Platform.IsMobile()) {\n#endif\n        if (handler.SupportsProxy) handler.Proxy = options.Proxy;\n#if NET\n        }\n#endif\n    }\n}\n",
+            ),
+        ],
         _ => return None,
     };
     Some(

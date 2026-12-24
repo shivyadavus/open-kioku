@@ -692,11 +692,16 @@ fn enclosing_module_scope<'s>(scopes: &'s ScopeIndex, scope_id: &ScopeId) -> Opt
 /// may declare one of the name, nothing is returned. A dotted name is read as
 /// [`csharp_qualified_types`] reads it.
 ///
-/// What this cannot see is left out, never guessed: a `global using` in another file, the
-/// implicit usings of a project file, and a type of the name in an assembly the repository does
-/// not hold. The last can stand in the way only where C# itself would call the name ambiguous,
-/// or in a `using` written inside a namespace block, which binds tighter than the namespaces
-/// around it and is read here as if it stood at the top of the file.
+/// A type parameter of an enclosing method or type comes before every level and names no
+/// declaration, and a name a syntax error may have hidden or misplaced a type of is left
+/// unresolved ([`crate::csharp_lookup::a_lost_type_may_be_named`]).
+///
+/// Not seen: a `global using` in another file, the implicit usings of a project file, and a
+/// type of the name in an assembly the repository does not hold. Such a type in an enclosing
+/// namespace, or in a namespace a `using` inside a namespace block opens (read here as if it
+/// stood at the top of the file), comes before what a `using` opens, so a name it takes is
+/// resolved to the repository's type all the same; in a namespace the file opens, it makes the
+/// name ambiguous, which C# rejects.
 pub(crate) fn csharp_types_named(
     repository: &SemanticRepository,
     symbols: &SymbolIndex,
@@ -705,6 +710,14 @@ pub(crate) fn csharp_types_named(
     within: &str,
     name: &str,
 ) -> Vec<(SymbolId, bool)> {
+    // A type a syntax error hid, or may have put under another qualified name, may be the one
+    // the name reaches.
+    if name
+        .split(['.', ':'])
+        .any(|level| crate::csharp_lookup::a_lost_type_may_be_named(symbols, level))
+    {
+        return Vec::new();
+    }
     if let Some(found) =
         csharp_qualified_types(repository, symbols, inheritance, file_id, within, name)
     {
@@ -746,6 +759,13 @@ pub(crate) fn csharp_types_named(
 
     let mut levels = within.split("::").collect::<Vec<_>>();
     loop {
+        // A type parameter of a method or type comes before the types around it (C# spec,
+        // "Namespace and type names"): `Entry` in `Box<Entry>` names no declaration.
+        if !levels.is_empty()
+            && crate::csharp_lookup::declares_type_parameter(symbols, &levels.join("::"), name)
+        {
+            return Vec::new();
+        }
         let found = if levels.is_empty() {
             types_at(name)
         } else {
@@ -884,15 +904,13 @@ pub(crate) fn csharp_qualified_types(
             .collect();
         return Some(unique(found, true));
     }
-    // `using Acme;` then `Outer.Inner`: a namespace opens its types, not its namespaces.
+    // `using Acme;` then `Outer.Inner`: a namespace opens its types, not its namespaces, so
+    // `first` must be a type of the opened namespace (C# spec, "Using namespace directives").
     let found = file_imports(repository, file_id, GLOB_IMPORT_LOCAL_NAME)
         .iter()
-        .flat_map(|binding| {
-            csharp_types_at(
-                symbols,
-                &format!("{}::{first}::{rest}", qualified(&binding.source_module)),
-            )
-        })
+        .map(|binding| format!("{}::{first}", qualified(&binding.source_module)))
+        .filter(|container| !csharp_types_at(symbols, container).is_empty())
+        .flat_map(|container| csharp_types_at(symbols, &format!("{container}::{rest}")))
         .collect();
     Some(unique(found, true))
 }
@@ -921,7 +939,7 @@ pub(crate) fn enclosing_qualified_name(
     String::new()
 }
 
-fn file_imports<'r>(
+pub(crate) fn file_imports<'r>(
     repository: &'r SemanticRepository,
     file_id: &FileId,
     local_name: &str,

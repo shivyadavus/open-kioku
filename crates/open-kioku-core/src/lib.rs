@@ -2350,6 +2350,49 @@ pub struct SyntaxFacts {
     /// The Rust `impl` blocks the file writes (#639).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rust_impl_blocks: Vec<RustImplBlock>,
+    /// What a C# file read through syntax errors may declare that its symbols do not record
+    /// (#712). Set only for a C# file parsed with errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csharp_unread: Option<CSharpUnread>,
+}
+
+/// The declarations a C# file read through syntax errors may hold that no symbol records, by
+/// name, so that resolution proves no edge a lost declaration could take instead (#712).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CSharpUnread {
+    /// Names a lost method, constructor or local function may have: every name written directly
+    /// before `(` or `<`, and not after `.`, in the text a declaration may have been lost from.
+    /// Every method declaration writes its name there, before its parameter list or its type
+    /// parameter list; a name after `.` is a member access or an explicit interface member.
+    pub methods: Vec<String>,
+    /// Names of types whose declaration was lost where the text does not settle which type or
+    /// namespace holds it, or that may stand under the wrong qualified name.
+    pub types: Vec<String>,
+    /// Types whose declaration an error node holds where the text settles its qualified name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placed_types: Vec<CSharpLostType>,
+    /// The file was read by pattern only: its types are recorded and none of their members.
+    /// `methods` then holds the names of the whole file, in every `#if` branch, and a method of
+    /// one of them matters elsewhere only as an extension method or a part of a partial type.
+    pub by_pattern: bool,
+    /// The text, in some `#if` branch, writes an extension method's `this` parameter or a C# 14
+    /// `extension` block: without one the file declares no extension method.
+    pub extensions: bool,
+    /// The text writes `partial`: without it the file holds no part of a type another file
+    /// declares.
+    pub partial: bool,
+    /// The namespaces every declaration of the file is in, when the text says: each file-scoped
+    /// namespace it writes. `None` when it writes a namespace block or none, so a declaration
+    /// may be in any namespace, the global one included.
+    pub namespaces: Option<Vec<String>>,
+}
+
+/// A C# type declaration a syntax error hid, by the qualified name the text around it settles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CSharpLostType {
+    pub qualified_name: String,
+    /// How many type parameters it declares: `Entry` and `Entry<T>` share a qualified name.
+    pub type_parameters: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

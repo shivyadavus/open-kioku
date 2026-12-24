@@ -62,6 +62,7 @@ pub(crate) fn resolve_self_member_outcome(
         &parent_type_id,
         &call.callee_name,
         &direct,
+        call.caller_symbol_id.as_ref(),
     ) {
         direct.extend(others);
         direct.sort_by(|left, right| left.0.cmp(&right.0));

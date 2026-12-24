@@ -38,7 +38,16 @@ enum Frame {
 }
 
 pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
+    read(file, content).0
+}
+
+/// The types the pattern reader names, with the names of those whose place it may have
+/// misread: each type it read inside another type, and, where the braces of the branches it
+/// reads do not balance, every type.
+fn read(file: &File, content: &str) -> (Vec<Symbol>, Vec<String>) {
     let masked = mask_comments_and_literals(content);
+    let mut nested = Vec::new();
+    let mut balanced = true;
     let mut file_namespace: Vec<String> = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
     let mut symbols = Vec::new();
@@ -96,6 +105,9 @@ pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
                     Frame::Other => {}
                 }
             }
+            if frames.iter().any(|frame| matches!(frame, Frame::Type(_))) {
+                nested.push(name.clone());
+            }
             levels.push(name.clone());
             let qualified_name = levels.join("::");
             let line_number = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -128,7 +140,7 @@ pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
             match byte {
                 b'{' => frames.push(pending.take().unwrap_or(Frame::Other)),
                 b'}' => {
-                    frames.pop();
+                    balanced &= frames.pop().is_some();
                 }
                 // `record Money(decimal Amount);` declares a type with no body.
                 b';' => pending = None,
@@ -136,7 +148,120 @@ pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
             }
         }
     }
-    symbols
+    balanced &= frames.is_empty();
+    let misread = if balanced {
+        nested
+    } else {
+        symbols.iter().map(|symbol| symbol.name.clone()).collect()
+    };
+    (symbols, misread)
+}
+
+/// What a file read by pattern only may declare that its symbols do not record (#712): its
+/// types are recorded, none of their members, and only the first branch of each `#if` group.
+///
+/// Every branch is read here, with comments and literals blanked. `methods` holds every name
+/// written directly before `(` or `<`: every method declaration, a classic extension method
+/// and a C# 14 extension block's member included, writes its name there, before its parameter
+/// list or its type parameter list, after its return type, a modifier or an attribute. A name
+/// after `.` is a member access or an explicit interface member, which is no extension method,
+/// and one after `new`, `return`, `await`, `throw`, `in`, an operator, `(` or `,` is a call. A static class
+/// whose header stands only in a later branch, or that the pattern reader nested inside a type
+/// whose braces do not balance, is read here all the same.
+///
+/// `types` names each type whose place the pattern reader may have misread, so that no name
+/// is proven to the place it gave: one it read inside another type, and every one where the
+/// braces of the branches it reads do not balance.
+pub(crate) fn unread(file: &File, content: &str) -> open_kioku_core::CSharpUnread {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    static THIS: OnceLock<Regex> = OnceLock::new();
+    static EXTENSION: OnceLock<Regex> = OnceLock::new();
+    static PARTIAL: OnceLock<Regex> = OnceLock::new();
+    static NAMESPACE: OnceLock<Regex> = OnceLock::new();
+    let name = NAME
+        .get_or_init(|| Regex::new(r"@?\b[A-Za-z_][A-Za-z0-9_]*\b").expect("valid name pattern"));
+    // `(this Entry e`, `([NotNull] this Entry e`, `(ref this Entry e`, `(in this Entry e`; not
+    // the `(this)` of an argument.
+    let this = THIS.get_or_init(|| {
+        Regex::new(r"\(\s*(?:\[[^\]]*\]\s*)*(?:(?:ref|in|scoped|readonly)\s+)*this\s+[A-Za-z_@(]")
+            .expect("valid extension pattern")
+    });
+    let extension = EXTENSION
+        .get_or_init(|| Regex::new(r"\bextension\s*[<(]").expect("valid extension block pattern"));
+    let partial = PARTIAL.get_or_init(|| Regex::new(r"\bpartial\b").expect("valid pattern"));
+    let namespace = NAMESPACE.get_or_init(|| {
+        Regex::new(r"\bnamespace\s+([A-Za-z_][A-Za-z0-9_.\s]*?)\s*([;{])")
+            .expect("valid namespace pattern")
+    });
+    // Directives name symbols, not code: `#if NET8_0_OR_GREATER`.
+    let code = mask_comments_and_literals(content)
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with('#') {
+                ""
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let methods = name
+        .find_iter(&code)
+        .filter(|found| {
+            code[found.end()..].trim_start().starts_with(['(', '<'])
+                && !follows_a_call_token(code[..found.start()].trim_end())
+        })
+        .map(|found| found.as_str().trim_start_matches('@').to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut namespaces = Some(std::collections::BTreeSet::new());
+    for captures in namespace.captures_iter(&code) {
+        let declared = captures[1]
+            .split('.')
+            .map(|level| level.split_whitespace().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("::");
+        match (&captures[2], namespaces.as_mut()) {
+            // A namespace block may sit beside a declaration in the global namespace or in
+            // another block, which the text does not settle.
+            ("{", _) => namespaces = None,
+            (_, Some(namespaces)) => {
+                namespaces.insert(declared);
+            }
+            _ => {}
+        }
+    }
+    let namespaces = namespaces.filter(|namespaces| !namespaces.is_empty());
+    let mut types = read(file, content).1;
+    types.sort();
+    types.dedup();
+    open_kioku_core::CSharpUnread {
+        methods: methods.into_iter().collect(),
+        types,
+        placed_types: Vec::new(),
+        by_pattern: true,
+        extensions: this.is_match(&code) || extension.is_match(&code),
+        partial: partial.is_match(&code),
+        namespaces: namespaces.map(|namespaces| namespaces.into_iter().collect()),
+    }
+}
+
+/// Whether code ending in `before` ends in a token no declaration's name follows (see
+/// [`unread`]): `.`, `new`, `return`, `await`, `throw`, `in`, an operator, `(` or `,`. A
+/// generic's `>` and a nullable's `?` end a return type, so they are not among them.
+fn follows_a_call_token(before: &str) -> bool {
+    const PUNCTUATION: &[&str] = &[
+        ".", "(", ",", "!", ":", "+", "-", "=", "=>", "&&", "||", "??",
+    ];
+    const WORDS: &[&str] = &["new", "return", "await", "throw", "in"];
+    PUNCTUATION.iter().any(|token| before.ends_with(token))
+        || WORDS.iter().any(|word| {
+            before.strip_suffix(word).is_some_and(|rest| {
+                !rest
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '@')
+            })
+        })
 }
 
 /// `content` with every comment, string, verbatim string, raw string and character literal
@@ -300,7 +425,7 @@ pub(crate) fn mask_comments_and_literals(content: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{mask_comments_and_literals, symbols};
+    use super::{mask_comments_and_literals, symbols, unread};
     use open_kioku_core::{Confidence, File, FileId, Language, RepositoryId, SymbolKind};
 
     fn file() -> File {
@@ -422,5 +547,23 @@ mod tests {
         assert!(!masked.contains('{'), "{masked}");
         assert!(masked.contains("var e = 1;"));
         assert!(masked.contains("var b ="));
+    }
+
+    /// A file read by pattern only records each name it may declare as a method, in every
+    /// branch, and not a name only a call writes; a type it may have misplaced by the braces of
+    /// the branches it reads is recorded by name.
+    #[test]
+    fn a_file_read_by_pattern_records_what_it_may_declare() {
+        let source = "namespace Acme.Ext;\n\npublic static class StoreExtensions\n{\n#if NET\n    public static void Save(this IStore store, string key) { store.Flush(); }\n#else\n    public static Entry Load<T>(this IStore store) => new Entry(Make(1), Other.Call());\n#endif\n    static int Count(int n) { return Total(n) + Sum(n); }\n\n    public class Inner { }\n}\n";
+        let read = unread(&file(), source);
+        assert!(read.by_pattern);
+        assert!(read.extensions);
+        assert!(!read.partial);
+        assert_eq!(read.namespaces, Some(vec!["Acme::Ext".to_string()]));
+        assert_eq!(read.methods, ["Count", "Load", "Save"]);
+        assert_eq!(read.types, ["Inner"]);
+
+        let unbalanced = "namespace Acme\n{\n    public class Tray\n    {\n        void Post(int n)\n        {\n            if (n > 0)\n            {\n#if NET\n            }\n#endif\n#if !NET\n            }\n#endif\n        }\n    }\n}\n";
+        assert_eq!(unread(&file(), unbalanced).types, ["Tray"]);
     }
 }

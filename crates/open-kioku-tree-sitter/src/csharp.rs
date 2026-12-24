@@ -277,6 +277,197 @@ pub(crate) fn misreads_a_declaration(root: Node<'_>, source: &[u8]) -> bool {
     }
 }
 
+/// What a C# file parsed with syntax errors may declare that its symbols do not record (#712).
+///
+/// Recovery loses a declaration three ways. It reads nothing inside an error node; it drops a
+/// declaration whose place it invented ([`symbol`]); and where it had to skip or invent a brace,
+/// the braces after that point no longer pair the way the source's do, so a member may sit
+/// under another type, or a method be read as a local function of the method before it. The
+/// first two keep the rest of the file where it was: what they lost is the text of the error
+/// nodes and the dropped declarations. After the third nothing in the file stands where it is
+/// known to, so every name of the file counts, and a nested type may be under the wrong type.
+pub(crate) fn unread(root: Node<'_>, source: &[u8]) -> open_kioku_core::CSharpUnread {
+    let mut methods = std::collections::BTreeSet::new();
+    let mut types = std::collections::BTreeSet::new();
+    let mut errors = Vec::new();
+    let mut braces_moved = false;
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.is_missing() && matches!(node.kind(), "{" | "}") {
+            braces_moved = true;
+        }
+        if node.is_error() {
+            let (opened, closed) =
+                leaves(node)
+                    .iter()
+                    .fold((0, 0), |(opened, closed), leaf| match leaf.kind() {
+                        "{" => (opened + 1, closed),
+                        "}" => (opened, closed + 1),
+                        _ => (opened, closed),
+                    });
+            braces_moved |= opened != closed;
+            errors.push(node);
+            continue;
+        }
+        if let Some((name, kind)) = declared(node, source) {
+            let type_like = is_type_declaration(node.kind());
+            if symbol(node, source, true).is_none() {
+                if type_like {
+                    types.insert(name.clone());
+                }
+                if type_like || matches!(kind, SymbolKind::Method | SymbolKind::Function) {
+                    methods.insert(name);
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+    }
+    let mut placed = Vec::new();
+    for error in &errors {
+        // After a moved brace no error node stands where it is known to.
+        let place = (!braces_moved).then_some(&mut placed);
+        scan_names(
+            *error,
+            source,
+            !braces_moved,
+            &mut methods,
+            &mut types,
+            place,
+        );
+    }
+    if braces_moved {
+        scan_names(root, source, true, &mut methods, &mut types, None);
+        // A type recovery read inside another type may belong outside it, and one it read
+        // in a namespace may belong in another, or inside a type.
+        collect_types(root, source, &mut types);
+    }
+    open_kioku_core::CSharpUnread {
+        methods: methods.into_iter().collect(),
+        types: types.into_iter().collect(),
+        placed_types: placed,
+        ..Default::default()
+    }
+}
+
+/// Adds the names `region` writes directly before `(` or `<`, and not after `.`, to `methods`
+/// when `with_methods`. An error region also adds the types it declares: to `placed` with the
+/// qualified name the region's place gives one written outside every brace of the region, when
+/// `placed` is given, and to `types` otherwise.
+fn scan_names(
+    region: Node<'_>,
+    source: &[u8],
+    with_methods: bool,
+    methods: &mut std::collections::BTreeSet<String>,
+    types: &mut std::collections::BTreeSet<String>,
+    mut placed: Option<&mut Vec<open_kioku_core::CSharpLostType>>,
+) {
+    let leaves = leaves(region);
+    let text = |at: usize| {
+        leaves
+            .get(at)
+            .and_then(|leaf| leaf.utf8_text(source).ok())
+            .unwrap_or_default()
+    };
+    let mut depth = 0usize;
+    for (index, leaf) in leaves.iter().enumerate() {
+        match leaf.kind() {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if leaf.kind() != "identifier" {
+            continue;
+        }
+        let name = text(index);
+        let before = index.checked_sub(1).map(text).unwrap_or_default();
+        if with_methods
+            && matches!(text(index + 1), "(" | "<")
+            && !NO_DECLARATION_AFTER.contains(&before)
+        {
+            methods.insert(name.to_string());
+        }
+        if !region.is_error()
+            || !matches!(before, "class" | "struct" | "interface" | "record" | "enum")
+        {
+            continue;
+        }
+        match placed.as_deref_mut() {
+            Some(placed) if depth == 0 => placed.push(open_kioku_core::CSharpLostType {
+                qualified_name: qualified_name(region, name, source),
+                type_parameters: type_parameter_count(&leaves[index + 1..]),
+            }),
+            _ => {
+                types.insert(name.to_string());
+            }
+        }
+    }
+}
+
+/// Tokens no declaration's name follows. A method, constructor, local function or extension
+/// block member writes its name after its return type, a modifier, an attribute or the end of
+/// the member before it: a name before `(` or `<` that follows one of these is a call
+/// (`x.Run(`, `new Entry(`, `= Make(`, `return Make(`), never a declaration.
+pub(crate) const NO_DECLARATION_AFTER: &[&str] = &[
+    ".", "new", "return", "await", "throw", "in", "=", "=>", "==", "!=", "(", ",", "!", "&&", "||",
+    "??", ":", "+", "-",
+];
+
+/// How many type parameters the leaves after a declared name list: `<T, U>` holds two.
+fn type_parameter_count(after: &[Node<'_>]) -> usize {
+    if after.first().map(Node::kind) != Some("<") {
+        return 0;
+    }
+    let mut depth = 0usize;
+    let mut count = 1;
+    for leaf in after {
+        match leaf.kind() {
+            "<" => depth += 1,
+            ">" => {
+                depth -= 1;
+                if depth == 0 {
+                    return count;
+                }
+            }
+            "," if depth == 1 => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Every leaf of `node`'s tree, in order, but comments.
+fn leaves(node: Node<'_>) -> Vec<Node<'_>> {
+    fn collect<'tree>(node: Node<'tree>, found: &mut Vec<Node<'tree>>) {
+        if node.child_count() == 0 {
+            if node.kind() != "comment" {
+                found.push(node);
+            }
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            collect(child, found);
+        }
+    }
+    let mut found = Vec::new();
+    collect(node, &mut found);
+    found
+}
+
+/// The names of the type declarations under `node`.
+fn collect_types(node: Node<'_>, source: &[u8], types: &mut std::collections::BTreeSet<String>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if is_type_declaration(child.kind()) {
+            if let Some((name, _)) = declared(child, source) {
+                types.insert(name);
+            }
+        }
+        collect_types(child, source, types);
+    }
+}
+
 /// Modifiers a local function may carry; an access modifier is never one of them.
 const LOCAL_FUNCTION_MODIFIERS: &[&str] = &["static", "async", "unsafe", "extern"];
 
@@ -987,6 +1178,29 @@ mod tests {
 
     fn parse(path: &str, source: &str) -> SyntaxFacts {
         parse_file(&file(path), source).expect("C# source parses")
+    }
+
+    /// A file parsed with syntax errors records what it may declare unseen: after a brace
+    /// recovery had to invent or skip, every name written before `(` or `<` that no call alone
+    /// writes, and every type, since none stands where it is known to.
+    #[test]
+    fn a_file_with_a_moved_brace_records_what_it_may_declare() {
+        let source = "namespace Acme\n{\n    public class Shelf\n    {\n        public void Post(int n)\n        {\n            if (n > 0) {\n                Notify(new Entry(n), x.Push(n));\n            }\n        }\n    }\n    }\n\n    public class Label<T>\n    {\n        public void Print() { return Render(); }\n    }\n}\n";
+        let facts = parse("src/Shelf.cs", source);
+        assert!(facts.syntax_errors);
+        let unread = facts
+            .csharp_unread
+            .expect("a file with syntax errors records what it may hide");
+        assert!(!unread.by_pattern);
+        assert_eq!(unread.methods, ["Label", "Notify", "Post", "Print"]);
+        assert_eq!(unread.types, ["Label", "Shelf"]);
+        assert!(unread.placed_types.is_empty());
+
+        let clean = parse(
+            "src/Clean.cs",
+            "namespace Acme;\n\npublic class Clean { }\n",
+        );
+        assert_eq!(clean.csharp_unread, None);
     }
 
     /// The facts relationships are resolved from: every call with what it is reached through,

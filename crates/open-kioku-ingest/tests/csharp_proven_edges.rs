@@ -388,3 +388,972 @@ fn a_this_call_beside_an_extension_method_is_unproven() {
         "{all:#?}"
     );
 }
+
+/// The proven calls among `edges`.
+fn proven_calls(edges: &[String]) -> Vec<String> {
+    edges
+        .iter()
+        .filter(|edge| edge.contains(" Calls proven"))
+        .cloned()
+        .collect()
+}
+
+/// A `using` directive opens the types of a namespace, not its namespaces (C# spec, "Using
+/// namespace directives"): after `using Acme.Deep;`, `Log.ISink` does not name
+/// `Acme.Deep.Log.ISink`, since `Log` is a namespace of `Acme.Deep`, not a type of it. A type of
+/// the opened namespace qualifies a name as before.
+#[test]
+fn a_using_opens_no_namespace_inside_the_one_it_names() {
+    let all = edges(&[
+        (
+            "src/Sinks.cs",
+            r#"namespace Acme.Deep.Log
+{
+    public interface ISink
+    {
+        void Emit();
+    }
+}
+
+namespace Acme.Deep
+{
+    public class Outer
+    {
+        public class Inner
+        {
+            public void Emit() { }
+        }
+    }
+}
+"#,
+        ),
+        (
+            "src/App.cs",
+            r#"using Acme.Deep;
+
+namespace Acme.App
+{
+    public class User
+    {
+        public void F(Log.ISink sink) { sink.Emit(); }
+
+        public void G(Outer.Inner inner) { inner.Emit(); }
+    }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(
+        proven_from(&all, "Acme::App::User"),
+        vec![
+            "Acme::App::User::G -> Acme::Deep::Outer::Inner UsesType proven",
+            "Acme::App::User::G -> Acme::Deep::Outer::Inner::Emit Calls proven",
+        ],
+        "{all:#?}"
+    );
+}
+
+/// A file the parser reads by pattern only may declare an extension method wherever its text
+/// says so, whatever the pattern reader made of it: under a `using static` of its class, in a
+/// static class whose header stands only in a later `#if` branch, or in one the reader nested
+/// inside a type whose braces do not balance (C# spec, "Extension method invocations"). The
+/// doubt is scoped by name: a call of a name the file never writes before `(` or `<` stays
+/// proven.
+#[test]
+fn an_extension_a_file_read_by_pattern_may_declare_is_found_by_its_name() {
+    let all = edges(&[
+        // `using static` opens the class, from a namespace the file does not enclose.
+        (
+            "src/Port.cs",
+            r#"using static Acme.Ext.PortExtensions;
+
+namespace Other
+{
+    public interface IPort
+    {
+        void Send(string key);
+        void Ping(string key);
+        void Sync(string key);
+    }
+
+    public class Caller
+    {
+        public void Run(IPort port) { port.Send("a", 2); port.Ping("a"); }
+    }
+}
+"#,
+        ),
+        (
+            "src/Elsewhere.cs",
+            r#"namespace Elsewhere
+{
+    public class Caller
+    {
+        public void Run(Other.IPort port) { port.Sync("a"); }
+    }
+}
+"#,
+        ),
+        // No file opens `Hidden.Ext` and no call is inside it, so its extension is in no
+        // call's scope.
+        (
+            "src/SyncExtensions.cs",
+            r#"namespace Hidden.Ext;
+
+public static class SyncExtensions
+{
+    public static void Sync(this Other.IPort port, string key, int copies)
+    {
+#if NET
+        if (copies > 0) {
+#else
+        if (copies < 0) {
+#endif
+        }
+    }
+}
+"#,
+        ),
+        (
+            "src/PortExtensions.cs",
+            r#"namespace Acme.Ext;
+
+public static class PortExtensions
+{
+    public static void Send(this Other.IPort port, string key, int copies)
+    {
+#if NET
+        if (copies > 0) {
+#else
+        if (copies < 0) {
+#endif
+        }
+    }
+}
+"#,
+        ),
+        // The static class's header stands only in the `#else` branch.
+        (
+            "src/Sink.cs",
+            r#"namespace E1
+{
+    public interface ISink
+    {
+        void Flush(string key);
+        void Purge(string key);
+    }
+
+    public class Caller
+    {
+        public void Run(ISink sink) { sink.Flush("a", 2); sink.Purge("a"); }
+    }
+}
+"#,
+        ),
+        (
+            "src/SinkExtensions.cs",
+            r#"namespace E1
+{
+#if LEGACY
+    public class Holder
+    {
+        public void M(bool a)
+        {
+            if (a) {
+#else
+    public static class SinkExtensions
+    {
+        public static void Flush(this ISink sink, string key, int copies)
+        {
+            if (copies > 0) {
+#endif
+            }
+        }
+    }
+}
+"#,
+        ),
+        // A file read by pattern only that writes no `this` parameter declares no extension
+        // method, whatever names it writes.
+        (
+            "src/Valve.cs",
+            r#"namespace E2
+{
+    public class Valve
+    {
+        public void Vent(int n)
+        {
+#if NET
+            while (n > 0) {
+#else
+            while (n-- > 0) {
+#endif
+            }
+        }
+    }
+}
+"#,
+        ),
+        // A part of a partial type whose header stands only in the `#else` branch.
+        (
+            "src/Shelf.cs",
+            r#"namespace F2
+{
+    public partial class Shelf
+    {
+        public void Put(string key) { }
+        public void Take(string key) { }
+    }
+
+    public class Caller
+    {
+        public void Run(Shelf shelf) { shelf.Put("a", 2); shelf.Take("a"); }
+    }
+}
+"#,
+        ),
+        (
+            "src/ShelfPut.cs",
+            r#"namespace F2
+{
+#if LEGACY
+    public class Spare
+    {
+        public void M(bool a)
+        {
+            if (a) {
+#else
+    public partial class Shelf
+    {
+        public void Put(string key, int copies)
+        {
+            if (copies > 0) {
+#endif
+            }
+        }
+    }
+}
+"#,
+        ),
+        // A class whose `#if` branches each open a brace makes the reader nest the static class
+        // inside it.
+        (
+            "src/Gate.cs",
+            r#"namespace E2
+{
+    public interface IGate
+    {
+        void Open(string key);
+        void Shut(string key);
+        void Vent(string key);
+    }
+
+    public class Caller
+    {
+        public void Run(IGate gate) { gate.Open("a", 2); gate.Shut("a"); gate.Vent("a"); }
+    }
+}
+"#,
+        ),
+        (
+            "src/GateExtensions.cs",
+            r#"namespace E2
+{
+    public class Holder
+    {
+        public void M(bool a, bool b)
+        {
+#if NET
+            if (a) {
+#endif
+#if !NET
+            if (b) {
+#endif
+            }
+        }
+    }
+
+    public static class GateExtensions
+    {
+        public static void Open(this IGate gate, string key, int copies) { }
+    }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(
+        proven_calls(&all),
+        vec![
+            "E1::Caller::Run -> E1::ISink::Purge Calls proven",
+            "E2::Caller::Run -> E2::IGate::Shut Calls proven",
+            "E2::Caller::Run -> E2::IGate::Vent Calls proven",
+            "Elsewhere::Caller::Run -> Other::IPort::Sync Calls proven",
+            "F2::Caller::Run -> F2::Shelf::Take Calls proven",
+            "Other::Caller::Run -> Other::IPort::Ping Calls proven",
+        ],
+        "{all:#?}"
+    );
+}
+
+/// The number of type parameters is part of a method's signature (C# spec, "Signatures and
+/// overloading"), so a derived `Get(string)` hides no base `Get<T>(string)`: `d.Get<int>("k")`
+/// binds the base's, and with no argument read the call is not proven to the derived one.
+#[test]
+fn a_method_hides_no_base_method_with_another_number_of_type_parameters() {
+    let all = edges(&[(
+        "src/Store.cs",
+        r#"namespace Acme;
+
+public class Base
+{
+    public T Get<T>(string key) => default;
+    public object Find(string key) => null;
+}
+
+public class Derived : Base
+{
+    public object Get(string key) => null;
+    public new object Find(string key) => null;
+}
+
+public class Caller
+{
+    public void Run(Derived d) { d.Get<int>("k"); d.Find("k"); }
+}
+"#,
+    )]);
+    assert_eq!(
+        proven_calls(&all),
+        vec!["Acme::Caller::Run -> Acme::Derived::Find Calls proven"],
+        "{all:#?}"
+    );
+}
+
+/// An extension method is one whose first parameter says `this`, whatever its return type
+/// (a tuple, or a generic type of one) and whatever stands beside `this` (`ref`, `in`, an
+/// attribute). Each is a candidate beside the instance method of its name.
+#[test]
+fn an_extension_method_is_read_whatever_its_return_type_or_receiver_modifiers() {
+    let all = edges(&[(
+        "src/Port.cs",
+        r#"using System;
+using System.Diagnostics.CodeAnalysis;
+
+namespace E1;
+
+public interface IPort
+{
+    void Send(string key);
+    void Ping(string key);
+    void Pull(string key);
+    void Drop(string key);
+}
+
+public struct Counter
+{
+    public void Bump(string label) { }
+    public int Peek(string label) => 0;
+}
+
+public static class PortExtensions
+{
+    public static void Send([NotNull] this IPort port, string key, int copies) { }
+    public static (int A, int B) Ping(this IPort port, string key, int copies) => (0, 0);
+    public static Func<(int, int)> Pull(this IPort port, string key, int copies) => null;
+    public static void Bump(ref this Counter counter, int n) { }
+    public static int Peek(in this Counter counter, int n) => n;
+}
+
+public class Caller
+{
+    public void Run(IPort port, Counter counter)
+    {
+        port.Send("a", 2);
+        port.Ping("a", 2);
+        port.Pull("a", 2);
+        port.Drop("a");
+        counter.Bump(2);
+        counter.Peek(2);
+    }
+}
+"#,
+    )]);
+    assert_eq!(
+        proven_calls(&all),
+        vec!["E1::Caller::Run -> E1::IPort::Drop Calls proven"],
+        "{all:#?}"
+    );
+}
+
+/// Recovery from a syntax error reads nothing inside an error node, and after a brace it had to
+/// skip or invent, nothing stands where it is known to: a declaration of the file may be lost.
+/// A call of a name such a file may declare is not proven, however the declaration would have
+/// taken part: as an extension method, or as another part's overload of a partial type. A name
+/// the file never writes before `(` costs nothing.
+#[test]
+fn a_declaration_a_syntax_error_may_hide_leaves_its_name_unproven() {
+    let all = edges(&[
+        (
+            "src/Core.cs",
+            r#"namespace E1
+{
+    public interface ISink
+    {
+        void Flush(string key);
+        void Purge(string key);
+    }
+
+    public class Caller
+    {
+        public void Run(ISink sink) { sink.Flush("a", 2); sink.Purge("a"); }
+    }
+}
+"#,
+        ),
+        // Recovery keeps `Kept` and loses the extension class to its errors.
+        (
+            "src/Recovered.cs",
+            r#"namespace E0
+{
+    public class Kept
+    {
+        public void Fine() { }
+    }
+}
+
+namespace E1
+{
+    public static class SinkExtensions
+    {
+        public static void Flush(this ISink sink, string key, int copies) { }
+
+        public static int Odd(this ISink sink)
+        {
+#if NET
+            if (sink != null) {
+#else
+            if (sink == null) {
+#endif
+                return 1;
+            }
+            return 0;
+        }
+    }
+}
+"#,
+        ),
+        (
+            "src/Store.cs",
+            r#"namespace F1
+{
+    public class Entry
+    {
+        public void Touch() { }
+    }
+
+    public partial class Store
+    {
+        public void Save(string key) { }
+        public void Load(string key) { }
+    }
+
+    // `Entry` here is the nested `Store.Entry` the error node hides, not `F1.Entry`.
+    public class Shop : Store
+    {
+        public void Run(Entry entry) { entry.Touch(); }
+    }
+}
+"#,
+        ),
+        // Recovery reads this whole part as one error node, braces balanced: the part's
+        // `Save(string, int)` is lost, and the type keeps its other part.
+        (
+            "src/StoreSave.cs",
+            r#"namespace F1;
+
+public delegate void Saved(Store store);
+
+public partial class Store
+{
+    public void Save(string key, int copies) { }
+
+    public class Entry
+    {
+        public void Touch() { }
+    }
+
+    internal static void Configure(Handler handler, Options options)
+    {
+#if NET
+        if (!Platform.IsBrowser()) {
+#endif
+        handler.UseCookies = false;
+        if (options.Credentials != null) handler.Credentials = options.Credentials;
+        if (options.Callback != null)
+            handler.Validate =
+                (request, cert) => options.Callback(request, cert);
+
+        if (options.Certificates != null) {
+            handler.Certificates.AddRange(options.Certificates);
+        }
+#if NET
+        }
+#endif
+        handler.AllowAutoRedirect = false;
+
+#if NET
+        if (!Platform.IsBrowser() && !Platform.IsMobile()) {
+#endif
+        if (handler.SupportsProxy) handler.Proxy = options.Proxy;
+#if NET
+        }
+#endif
+    }
+}
+"#,
+        ),
+        // Each configuration opens one brace, but the pattern reader reads the first branch
+        // of both groups, so it reads `G1.Entry` inside `Book`. `Entry` in a type deriving
+        // from `Book` is not proven to the nested type it seems to be: C# finds `G2.Entry`.
+        (
+            "src/Book.cs",
+            r#"namespace G1
+{
+    public class Book
+    {
+        public void Post(int n)
+        {
+#if NET
+            if (n > 0) {
+#endif
+#if !NET
+            if (n < 0) {
+#endif
+            }
+        }
+    }
+
+    public class Entry
+    {
+        public void Post() { }
+    }
+}
+"#,
+        ),
+        // A stray brace closes `H1` early, so recovery reads `H1.Label` in the global
+        // namespace, where `Printer` would find it before the `H2.Label` its `using` opens.
+        (
+            "src/Shelf.cs",
+            r#"namespace H1
+{
+    public class Shelf
+    {
+        public void Post(int n)
+        {
+            if (n > 0) {
+            }
+        }
+    }
+    }
+
+    public class Label
+    {
+        public void Print() { }
+    }
+}
+"#,
+        ),
+        (
+            "src/Label.cs",
+            r#"namespace H2
+{
+    public class Label
+    {
+        public void Print() { }
+    }
+}
+"#,
+        ),
+        (
+            "src/Printer.cs",
+            r#"using H2;
+
+namespace H3
+{
+    public class Printer
+    {
+        public void Run(Label label) { label.Print(); }
+    }
+}
+"#,
+        ),
+        // Each configuration closes one brace, but the pattern reader reads both, so it reads
+        // `Tray.Item` as `J1.Item`, where `Desk` would find it before the `J2.Item` its
+        // `using` opens.
+        (
+            "src/Tray.cs",
+            r#"namespace J1
+{
+    public class Tray
+    {
+        public void Post(int n)
+        {
+            if (n > 0)
+            {
+#if NET
+            }
+#endif
+#if !NET
+            }
+#endif
+        }
+
+        public class Item
+        {
+            public void Mark() { }
+        }
+    }
+}
+"#,
+        ),
+        (
+            "src/Item.cs",
+            r#"namespace J2
+{
+    public class Item
+    {
+        public void Mark() { }
+    }
+}
+"#,
+        ),
+        (
+            "src/Desk.cs",
+            r#"using J2;
+
+namespace J1
+{
+    public class Desk
+    {
+        public void Run(Item item) { item.Mark(); }
+    }
+}
+"#,
+        ),
+        (
+            "src/Ledger.cs",
+            r#"using G1;
+
+namespace G2
+{
+    public class Entry
+    {
+        public void Post() { }
+    }
+
+    public class Ledger : Book
+    {
+        public void Run(Entry entry) { entry.Post(); }
+    }
+}
+"#,
+        ),
+        (
+            "src/Caller.cs",
+            r#"namespace F1
+{
+    public class Caller
+    {
+        public void Run(Store store) { store.Save("a", 2); store.Load("a"); }
+    }
+}
+"#,
+        ),
+    ]);
+    let calls = proven_calls(&all)
+        .into_iter()
+        .filter(|edge| edge.contains("::Caller::Run"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        vec![
+            "E1::Caller::Run -> E1::ISink::Purge Calls proven",
+            "F1::Caller::Run -> F1::Store::Load Calls proven",
+        ],
+        "{all:#?}"
+    );
+    assert_eq!(
+        proven_from(&all, "G2::Ledger"),
+        Vec::<String>::new(),
+        "{all:#?}"
+    );
+    assert_eq!(
+        proven_from(&all, "J1::Desk"),
+        Vec::<String>::new(),
+        "{all:#?}"
+    );
+    assert_eq!(
+        proven_from(&all, "H3::Printer"),
+        Vec::<String>::new(),
+        "{all:#?}"
+    );
+    assert_eq!(
+        proven_from(&all, "F1::Shop"),
+        vec!["F1::Shop -> F1::Store Extends proven"],
+        "{all:#?}"
+    );
+}
+
+/// A method hides a base method only when their parameter types are the same types, which the
+/// same text does not prove: `Entry` in two namespaces is two types, and a base's `Keep(T)`
+/// in a type deriving from `Base<string>` is `Keep(string)` (C# spec, "Hiding through
+/// inheritance"). A parameter type both reach as one repository type, or a predefined one,
+/// hides as before.
+#[test]
+fn a_parameter_type_of_the_same_text_may_be_another_type() {
+    let all = edges(&[
+        (
+            "src/Types.cs",
+            r#"namespace L
+{
+    public class Entry { }
+
+    public class Base
+    {
+        public void Take(Entry e) { }
+    }
+}
+
+namespace R
+{
+    public class Entry { }
+
+    public class Derived : L.Base
+    {
+        public void Take(Entry e) { }
+    }
+
+    public class Caller
+    {
+        public void Run(Derived d) { d.Take(new L.Entry()); }
+    }
+}
+
+namespace G
+{
+    public class Base<T>
+    {
+        public void Keep(T item) { }
+    }
+
+    public class Derived<T> : Base<string>
+    {
+        public void Keep(T item) { }
+    }
+
+    public class Caller
+    {
+        public void Run(Derived<int> d) { d.Keep("s"); }
+    }
+}
+
+namespace S
+{
+    public class Entry { }
+
+    public class Base
+    {
+        public void Take(Entry e, int n) { }
+        public void Copy(System.IO.Stream s) { }
+    }
+
+    public class Derived : Base
+    {
+        public new void Take(Entry e, int n) { }
+        public new void Copy(System.IO.Stream s) { }
+    }
+
+    public class Caller
+    {
+        public void Run(Derived d) { d.Take(new Entry(), 1); d.Copy(null); }
+    }
+}
+
+namespace O
+{
+    public class Base
+    {
+        public virtual void Take(L.Entry e) { }
+    }
+
+    public class Derived : Base
+    {
+        // An override has its base method's signature, however it spells the types.
+        public override void Take(global::L.Entry e) { }
+    }
+
+    public class Caller
+    {
+        public void Run(Derived d) { d.Take(null); }
+    }
+}
+"#,
+        ),
+        // `Packet` reaches no repository type in either file, and the files open different
+        // namespaces: the two may be two outside types.
+        (
+            "src/Wire.cs",
+            r#"using Vendor.A;
+
+namespace W
+{
+    public class Base
+    {
+        public void Send(Packet p) { }
+    }
+}
+"#,
+        ),
+        (
+            "src/WireDerived.cs",
+            r#"using Vendor.B;
+
+namespace W.Inner
+{
+    public class Derived : W.Base
+    {
+        public void Send(Packet p) { }
+    }
+
+    public class Caller
+    {
+        public void Run(Derived d) { d.Send(null); }
+    }
+}
+"#,
+        ),
+    ]);
+    let calls = proven_calls(&all)
+        .into_iter()
+        .filter(|edge| edge.contains("::Caller::Run") && !edge.contains("::Entry::Entry"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        vec![
+            "O::Caller::Run -> O::Derived::Take Calls proven",
+            "S::Caller::Run -> S::Derived::Copy Calls proven",
+            "S::Caller::Run -> S::Derived::Take Calls proven",
+        ],
+        "{all:#?}"
+    );
+}
+
+/// `new T(..)` may bind a constructor the source does not write: a struct's parameterless
+/// constructor, a record's copy constructor, and a primary constructor written in the type's
+/// header (C# spec, "Default constructors", "Records", "Primary constructors"). With no argument
+/// read, a call to a type that has one is not proven to the constructor the source writes.
+#[test]
+fn a_constructor_the_source_does_not_write_leaves_new_unproven() {
+    let all = edges(&[(
+        "src/Make.cs",
+        r#"namespace Acme;
+
+public struct Point
+{
+    public Point(int x) { }
+}
+
+public record Money(decimal Amount)
+{
+    public Money(string text) : this(0m) { }
+}
+
+public class Service(int size)
+{
+    public Service(string name) : this(0) { }
+}
+
+public class Plain
+{
+    public Plain(int n) { }
+}
+
+// The copy constructor is `protected`: only `Tag`'s own text can create a `Tag` through it.
+public record Tag
+{
+    public Tag(string text) { }
+
+    public Tag Again() => new Tag(this);
+}
+
+public class Maker
+{
+    public void Run()
+    {
+        var point = new Point();
+        var money = new Money(1m);
+        var service = new Service(1);
+        var plain = new Plain(1);
+        var tag = new Tag("a");
+    }
+}
+"#,
+    )]);
+    assert_eq!(
+        proven_calls(&all),
+        vec![
+            "Acme::Maker::Run -> Acme::Plain::Plain Calls proven",
+            "Acme::Maker::Run -> Acme::Tag::Tag Calls proven",
+        ],
+        "{all:#?}"
+    );
+}
+
+/// A type parameter comes before every type of its name in the types and namespaces around it
+/// (C# spec, "Namespace and type names"): `Entry` inside `Box<Entry>`, or inside a method
+/// `Use<Entry>`, names the type parameter, which no declaration of the repository is.
+#[test]
+fn a_type_parameter_comes_before_a_type_of_its_name() {
+    let all = edges(&[(
+        "src/Box.cs",
+        r#"namespace Acme;
+
+public interface ITouch
+{
+    void Touch();
+}
+
+public class Entry
+{
+    public void Touch() { }
+}
+
+public class Box<Entry> where Entry : ITouch
+{
+    private Entry held;
+
+    public void Run(Entry e) { e.Touch(); held.Touch(); }
+}
+
+public class Bag
+{
+    public void Use<Entry>(Entry e) where Entry : ITouch { e.Touch(); }
+
+    public void Plain(Entry e) { e.Touch(); }
+}
+"#,
+    )]);
+    let into_entry = all
+        .iter()
+        .filter(|edge| edge.contains("-> Acme::Entry") && edge.ends_with(" proven"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        into_entry,
+        vec![
+            "Acme::Bag::Plain -> Acme::Entry UsesType proven",
+            "Acme::Bag::Plain -> Acme::Entry::Touch Calls proven",
+        ],
+        "{all:#?}"
+    );
+}

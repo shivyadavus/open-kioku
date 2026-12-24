@@ -1655,6 +1655,7 @@ fn type_member_outcome(
                 type_id,
                 &call.callee_name,
                 &members,
+                call.caller_symbol_id.as_ref(),
             ) {
                 others.extend(extra);
                 doubt.get_or_insert(reason);
@@ -1756,11 +1757,8 @@ pub(crate) fn csharp_extension_methods(ctx: &ResolutionContext<'_>, name: &str) 
             ctx.symbols.get(id).is_some_and(|symbol| {
                 symbol.language == Language::CSharp
                     && matches!(symbol.kind, SymbolKind::Method | SymbolKind::Function)
-                    && (symbol.signature.as_deref().is_some_and(|signature| {
-                        signature.split_once('(').is_some_and(|(_, parameters)| {
-                            parameters.trim_start().starts_with("this ")
-                        })
-                    }) || crate::csharp_lookup::is_extension_block_member(ctx.symbols, symbol))
+                    && (crate::csharp_lookup::is_classic_extension(symbol)
+                        || crate::csharp_lookup::is_extension_block_member(ctx.symbols, symbol))
             })
         })
         .cloned()

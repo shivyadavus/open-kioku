@@ -315,6 +315,7 @@ fn csharp_bare_call_outcome(
                         type_id,
                         name,
                         &methods,
+                        call.caller_symbol_id.as_ref(),
                     ) {
                         methods.extend(others);
                         normalize_symbol_ids(&mut methods);
