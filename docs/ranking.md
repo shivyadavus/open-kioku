@@ -188,13 +188,16 @@ in `open-kioku-core` computes it from typed inputs (weights in parentheses):
 - `boundary_tightness` (0.15) and `runtime_corroboration` (0.05): the allowed-file bound and the typed `runtime_corroboration` score component on selected results.
 - `index_coverage` (weight 0; present only with a coverage gap): the lowest indexed share among the languages `IndexCoverage::gaps` returns for the manifest the pack or plan read, carrying one evidence id per gap, `coverage:<language>:<cause>` (`coverage:rust:git_ignore`). The id names the `coverage.by_language`, `coverage.policy_excluded_by_language` and `coverage.policy_excluded_dirs_by_language` entries that `repo_status` and `ok --json status` report, so the signal traces to the persisted manifest. Caps price it, not weight; see "Index coverage gaps".
 - `index_coverage_selected_language` (weight 0; present only when the 0.74 cap applies): a coverage gap whose possibly-first-party files are mostly missing and whose language matches the selected context's, carrying the matching gaps' evidence ids; its value is the indexed share of those files. `ok preflight` and MCP `plan_change {detail: "preflight"}` read this signal to withhold `safe_to_start`; see "Index coverage gaps".
+- `index_coverage_pruned_source` (weight 0, value 0; present only when the task reaches a pruned directory holding git-tracked source): carries one evidence id per directory, `coverage:pruned:<path>`, the same ref a plan's forbidden rules cite. It names the `coverage.pruned` entry `repo_status` and `ok --json status` report, so the signal traces to the persisted manifest. Caps price it, not weight; see "Pruned directories holding tracked source".
 
 Caps apply after the weighted sum, in this order: 0.35 with no primary context; 0.55 when
 exact references, validation targets, and runtime signals are all absent; 0.74 without exact
 evidence; 0.30 when no task term appears in the selected context, or 0.50 when fewer than
 `WEAK_TASK_RELEVANCE` (0.34) of them do; 0.60 with counted negative evidence; 0.50 when
 every named task identifier is unmatched by the selected context; 0.50 or 0.74 beside a
-majority coverage gap under the conditions in "Index coverage gaps"; and 0.94 with any
+majority coverage gap under the conditions in "Index coverage gaps"; 0.50 when the task
+names the path of a pruned directory whose tracked source counts as missing ("Pruned
+directories holding tracked source"); and 0.94 with any
 caveat except a coverage caveat, including a plan's evidence-quality caveats attached
 after scoring. The `Exact` label
 additionally requires `exact_reference_count > 0`; otherwise the label stops at `High`.
@@ -352,6 +355,101 @@ a `lib/` of copied code is `unclassified` and priced as first-party source.
 The languages are looked up only when a gap that can cap exists: a selection's symbol
 supplies its language when it has one, and otherwise its file record is read by path, once
 per distinct primary path. A pack over an index without one reads nothing extra.
+
+### Pruned directories holding tracked source
+
+A coverage gap is per language, and a pruned directory is not one: discovery never walks it, so
+its files are counted only as `tracked_source_files` on its `coverage.pruned` entry, a count
+from `git ls-files`. Three reasons count that source as missing: an undeclared `build` or
+`dist` (`undeclared_build_dir`, the weak rule), a directory behind a stray `.git` that this
+repository tracks files under (`submodule` with a non-zero count), and committed source under an
+MSBuild `bin` or `obj` (`msbuild_output`). A name defined there is
+absent from the index and not absent from the repository. Without a link from the task to such a
+directory, a pack would say the name "does not exist in this repository or needs `ok index`".
+
+The prune record holds no file names and no languages, and the link is made without reading
+any file in the directory. `IndexCoverage::pruned_source_links` uses two rules, and both are
+narrow on purpose. Most tasks in a repository with such a directory are about indexed code, and a caveat
+on all of them would teach readers to ignore it.
+
+| Link | Fires when | Directories |
+| --- | --- | --- |
+| named by the task | a whitespace-delimited task token holding a `/` or `\` (`tools/build/plan.py`, `./build/`, `../tools/build/x`, `tools\build\x.py`, `src/../tools/build/x`, `` `tools/build` ``, `tools/build/plan.py:12`) is the directory's path or a path below it, compared ignoring case, after `.` and `..` segments resolve. An absolute path counts when it lies under the repository root (`/work/ledger/tools/build/x`, or `C:\src\ledger\tools\build\x` under a Windows root); any other `/tools/build/x` is read as repository-relative, and a drive path elsewhere or a `~` path names nothing. A bare word (`build`, `dist`) never counts, and neither does a sibling sharing a prefix (`tools/builder/`), a path that `..` takes out of the directory (`tools/build/../app/x`), or any token holding `://` (a URL names no repository path, wherever the path sits in it) | any listed directory holding tracked source, whatever its reason |
+| a name tied to the directory | a task name (a named anchor, never a hyphenated one, or a single-word capitalised name such as `Planner`, the task's first word included) that no indexed symbol has with that exact spelling, and that positive evidence ties to the directory. **An import**: a selected source file imports it from a module under the directory. Python `from tools.build.plan import Planner` (the module read from every directory holding the importer, a relative module from its own), or `import tools.build.plan as plan` with `plan.Planner` in a selected snippet; TypeScript or JavaScript `import { renderBundle } from "../tools/build/bundle"` (default, named and `type` imports, or `* as bundle` used as `bundle.renderBundle`; a bare package never); Rust `use crate::build::plan::BuildPlan` (from the crate's `src/`), `self::` or `super::`, or `use build::plan::BuildPlan` read from the importing module as Rust 2018 reads it (never `std`, `core` or `alloc`); Java `import tools.build.Plan`; C# `using static Tools.Build.StepFormatter` or an alias, whose namespace spells the directory's path or ends with it in two or more segments, ignoring case; Go, an import whose path is the module path of the `go.mod` holding the directory followed by the directory's path below that `go.mod` (`example.com/ledger/internal/legacy` for `internal/legacy/` under `module example.com/ledger`), or a path below it, with the name used as `legacy.Settle` in a selected snippet. The root `go.mod` is read, or the innermost tracked one below it outside every pruned directory; with none, no Go import counts, and a standard-library or third-party path (`go/build`, `golang.org/x/tools/go/packages`) never does. **A file name**, for a compound name only (two or more words: `SettleQueue`, `buildPlan`, `build_plan`): Git tracks a program source file (Rust, Java, TypeScript, JavaScript, Python, Go or C#) under the directory named after it, ignoring case, `_` and `-`, up to its first `.`: `SettleQueue.cs` for `SettleQueue`, `build_plan.rs` for `BuildPlan`. Not when an indexed symbol has the name in any case (`settleQueue` for `SettleQueue`), and not when a selected file imports the name, or qualifies it with a module alias, from a module outside every such directory (`from pathlib import PurePath`, `packages.NeedFiles`). A single word (`Config`, `Path`, `Utils`, `Task`) is tied only by an import, however its file is named, and a Markdown, text, YAML, JSON, TOML or SQL file never ties anything. Absence from the symbol table alone is never evidence: a library type (`HashMap`, `OrderedDict`, `useState`), a field, a local, a prose word and a name the task asks to create are absent too | every listed directory pruned as `undeclared_build_dir`, `submodule` or `msbuild_output` holding tracked source |
+
+The import records come from the index. A Python, TypeScript, JavaScript or Go record holds the
+module but not the names it binds, so those are read from the import statement's lines in the
+importing file, and only when the file on disk still has its indexed content hash. A file name
+under the directory and a nested `go.mod` come from `git ls-files`, so only paths are read under
+the directory, never contents. Known misses, each silent rather than wrong: a TypeScript
+`export … from` or `require()`, which the index does not record as imports; a Go package whose
+name is neither its path's last segment (the one before it after a `/v2` major version) nor that
+segment without a `.v3` suffix, a `go-` prefix or a `-go` suffix; a Go module whose `go.mod` is
+neither at the root nor tracked; a C# namespace `using Tools.Build;` whose type is a single word;
+a compound name that no selected file imports, defined in a file named otherwise (a
+`check_commit_message` in `check-surface.py`); and a single word that no import of a selected
+file binds, such as one brought in by a Python star import.
+
+Directories pruned on strong evidence (`build_output` with a cache tag or a manifest beside
+it, `dependencies`, `virtual_env`) never link through an undefined name. Their committed files
+are output or installed packages, so a missing name is not explained by them, just as they
+never lower coverage. They link only when the task names their path. A directory with a
+tracked count of zero, or with no count (outside Git), never links. A secret-like path is
+never named: ingest does not list one, and the link skips any such entry an older or imported
+manifest holds. Evidence is gathered only when a weak, stray-`.git` or MSBuild output
+directory holding tracked source is listed and the task has a name that no indexed symbol has
+with that spelling: the symbol table once per candidate, the selected files' import records, and
+one `git ls-files`, with literal pathspecs, covering every such directory and each `go.mod` that
+may hold one. Git runs only when a compound name is left untied or a Go import needs its module
+path, and a plan reuses the links of the context pack it is built from. Any other repository,
+and any task whose names the index defines, looks nothing up. Files are read, and Git is asked,
+in the repository queried, never at the root the index recorded, so an index copied with its
+checkout answers for the copy. A failed read (an unreadable store, no repository root, no Git)
+ties nothing rather than failing the pack.
+
+A link is reported on context and plan alike, through `open_kioku_context::pruned_source_links`:
+
+- a coverage caveat, exempt from the 0.94 any-caveat cap like a gap's. For an undefined
+  name: `index coverage: compile_plan has no indexed definition and may be in tools/build/,
+  which the index pruned (tools/build/: undeclared build directory, 1 tracked source file); an
+  absence there is not evidence`. For a named directory: `index coverage: the task names
+  dist/, which the index pruned (dist/: build output, 60 tracked source files); the index never
+  read those files`. At most three directories are named, and the rest are counted;
+- the zero-weight `index_coverage_pruned_source` component, citing `coverage:pruned:<path>`;
+- the same facts in the one `coverage` negative evidence item, with
+  `index_manifest.quality.coverage.pruned` and the ids among its `inspected_sources`. Its next
+  probe names the remedy: `[index] keep_dirs` for an undeclared build directory, moving the
+  stray `.git` out of the tree (not deleting it) for a nested repository, or editing through
+  the source for strong-evidence
+  output. It is not counted in `negative_evidence_count`;
+- the `anchor` item's next probe, which says the name may be in the directory, `which the
+  index pruned`, instead of saying it does not exist.
+
+**Cap: 0.50 (`Low`)**, with the blocker `the task names a directory the index pruned:
+tools/build/ (1 tracked source file)`, only when the task names the path of a directory whose
+tracked source counts as missing (`undeclared_build_dir`, `submodule`, `msbuild_output`). The task points at
+files the index never read. A plan adds the risk reason `low confidence: the task names a
+directory the index pruned: …`, and `ok preflight` reads the plan's `Low` label as
+`insufficient_evidence`.
+
+**Cap: 0.74 (below `High`)** for a tied name, with no blocker. Its definition is in files the
+index never read, so the pack cannot be `High` about it, as beside a selection in a language the
+index mostly excluded; the task did not point at those files, so it is not `Low` either. A name
+with no tie, such as one the task asks to create, costs nothing here. An unmatched identifier still lowers confidence through the `anchor` item: the 0.60
+counted-negative-evidence cap, or 0.50 when every named identifier is unmatched. A plan adds the
+disclosure `named task anchor(s) … have no indexed definition and may be defined in a
+directory the index pruned: …`. Hyphenated anchors (`--dry-run`, `X-Request-Id`) are flags,
+headers or package names, never symbol names, so they are never candidates.
+
+`ok preflight` and MCP `plan_change {detail: "preflight"}` withhold `safe_to_start` whenever
+the `index_coverage_pruned_source` signal is present, for either link and any reason, and
+answer `start_with_caution` instead: the index cannot say what an edit there touches.
+
+A strong-evidence directory the task names is reported and caps nothing. Its committed files
+are build output by evidence, and an edit to them goes through their source, which the index
+holds. The `anchor` probe names only directories whose tracked source counts as missing.
+With a majority coverage gap as well, it adds that the index excluded most of a language's
+source. The blocker and risk reason name at most three directories, and count the rest.
 
 Use `ok search --explain-ranking "query"` to inspect dominant signals for each
 result. Use `ok eval` to compare baseline ranking, fused ranking, and signal
