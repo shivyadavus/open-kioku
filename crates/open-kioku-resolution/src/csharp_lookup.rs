@@ -51,7 +51,38 @@ fn header_words(symbol: &Symbol) -> impl Iterator<Item = &str> {
         .as_deref()
         .unwrap_or_default()
         .split(|c: char| c.is_whitespace() || c == '<' || c == '(' || c == ':')
-        .take_while(move |word| *word != name)
+        .take_while(move |word| {
+            *word != name
+                && !(word.contains(['@', '\\']) && open_kioku_core::csharp_name(word) == name)
+        })
+}
+
+/// The constructors `new T(..)` may bind among `members`, the members of `type_id` named
+/// `name`: a static constructor runs when the type is first used and no object creation calls
+/// it, so a type whose only written constructor is static has `new T()` bind the parameterless
+/// one its source does not write (C# spec, "Static constructors", "Default constructors").
+/// Other members are kept as they are.
+pub(crate) fn object_creation_candidates(
+    symbols: &SymbolIndex,
+    type_id: &SymbolId,
+    name: &str,
+    members: Vec<SymbolId>,
+) -> Vec<SymbolId> {
+    if symbols
+        .get(type_id)
+        .is_none_or(|owner| owner.language != Language::CSharp || owner.name != name)
+    {
+        return members;
+    }
+    members
+        .into_iter()
+        .filter(|id| {
+            symbols.get(id).is_none_or(|member| {
+                !(matches!(member.kind, SymbolKind::Method)
+                    && header_words(member).any(|word| word == "static"))
+            })
+        })
+        .collect()
 }
 
 /// Whether `method` is a member of a C# 14 extension block (`extension(Entry e) { .. }`), which
@@ -409,7 +440,8 @@ const OBJECT_MEMBERS: &[&str] = &[
 /// `ToString`, `GetHashCode` and `GetType`, which only an `override` takes the place of; and a
 /// file read through syntax errors may have lost one ([`CSharpUnread`]). A constructor call
 /// may bind a constructor the source does not write: a struct's parameterless one, a primary
-/// constructor, or, from `caller` inside a record's own text, its copy constructor. A field, property or event of the name is read
+/// constructor, or, from `caller` inside a record's own text, its copy constructor. A static
+/// constructor is never one ([`object_creation_candidates`]). A field, property or event of the name is read
 /// as before.
 ///
 /// [`CSharpUnread`]: open_kioku_core::CSharpUnread
@@ -594,9 +626,7 @@ fn constructor_doubt(parts: &[&Symbol], inside: bool) -> Option<String> {
     parts
         .iter()
         .any(|part| {
-            part.signature
-                .as_deref()
-                .is_some_and(|signature| parameter_list(signature, &part.name).is_some())
+            header(part).is_some_and(|signature| parameter_list(&signature, &part.name).is_some())
         })
         .then(|| format!("`{type_name}` has a primary constructor its source writes in its header"))
 }
@@ -718,11 +748,13 @@ impl Reading<'_> {
             return left == right && left.len() == 1;
         }
         let owner = |symbol: &Symbol| container(&symbol.qualified_name).to_string();
+        let same_imports = |local: &str| {
+            let left = self.imports_at(hider, local);
+            left.is_some() && left == self.imports_at(method, local)
+        };
         container(&owner(hider)) == container(&owner(method))
-            && (hider.file_id == method.file_id
-                || (self.imports(&hider.file_id, GLOB_IMPORT_LOCAL_NAME)
-                    == self.imports(&method.file_id, GLOB_IMPORT_LOCAL_NAME)
-                    && self.imports(&hider.file_id, first) == self.imports(&method.file_id, first)))
+            && same_imports(GLOB_IMPORT_LOCAL_NAME)
+            && same_imports(first)
     }
 
     /// Whether `name` is a type parameter of a type `member` is declared in, at any depth.
@@ -751,13 +783,37 @@ impl Reading<'_> {
         false
     }
 
-    /// The targets the `using` directives of `file_id` give `local`, as a set.
-    fn imports(&self, file_id: &open_kioku_core::FileId, local: &str) -> BTreeSet<String> {
-        crate::context::file_imports(self.repository, file_id, local)
-            .iter()
-            .filter(|binding| binding.is_glob == (local == GLOB_IMPORT_LOCAL_NAME))
-            .map(|binding| binding.source_module.clone())
-            .collect()
+    /// The targets the `using` directives in scope at `symbol`'s declaration give `local`, as a
+    /// set: those of its file written outside every namespace block, or in a namespace block
+    /// around it. One in another block of the file is not (`namespace S { using V1; .. }` /
+    /// `namespace S { using V2; .. }`). `None` when the declarations around `symbol` are not all
+    /// known, so the scopes it is in are not either.
+    fn imports_at(&self, symbol: &Symbol, local: &str) -> Option<BTreeSet<String>> {
+        let mut scopes = BTreeSet::new();
+        let mut current = Some(symbol);
+        let mut depth = 0;
+        while let Some(declaration) = current {
+            scopes.insert(declaration.scope_id.as_ref()?);
+            current = match &declaration.parent_symbol_id {
+                Some(parent) => Some(self.symbols.get(parent)?),
+                None => None,
+            };
+            depth += 1;
+            if depth > 64 {
+                return None;
+            }
+        }
+        Some(
+            crate::context::file_imports(self.repository, &symbol.file_id, local)
+                .iter()
+                .filter(|binding| binding.is_glob == (local == GLOB_IMPORT_LOCAL_NAME))
+                .filter(|binding| {
+                    scopes.contains(&binding.scope_id)
+                        || binding.scope_id.0 == crate::context::UNSCOPED_IMPORT
+                })
+                .map(|binding| binding.source_module.clone())
+                .collect(),
+        )
     }
 }
 
@@ -779,17 +835,16 @@ fn type_names(parameter: &str) -> impl Iterator<Item = &str> {
 
 /// The type parameters a declaration's signature writes after its name.
 pub(crate) fn type_parameters_of(symbol: &Symbol) -> Vec<String> {
-    let Some(signature) = symbol.signature.as_deref() else {
+    let Some(signature) = header(symbol) else {
         return Vec::new();
     };
-    after_names(signature, &symbol.name)
-        .find_map(|rest| {
-            if !rest.starts_with('<') {
-                return None;
-            }
-            Some(type_parameter_names(&rest[1..closing(rest, '<', '>')?]))
-        })
-        .unwrap_or_default()
+    let found = after_names(&signature, &symbol.name).find_map(|rest| {
+        if !rest.starts_with('<') {
+            return None;
+        }
+        Some(type_parameter_names(&rest[1..closing(rest, '<', '>')?]))
+    });
+    found.unwrap_or_default()
 }
 
 /// Whether a type declaration a syntax error hid may be the one a C# name `name` reaches. One
@@ -847,6 +902,18 @@ fn type_parameter_names(list: &str) -> Vec<String> {
         .collect()
 }
 
+/// A declaration's header with its names read as the compiler reads them
+/// ([`open_kioku_core::csharp_name`]), as its symbol's name is: `@Save(string @key)` is
+/// `Save(string key)`.
+fn header(symbol: &Symbol) -> Option<std::borrow::Cow<'_, str>> {
+    let signature = symbol.signature.as_deref()?;
+    Some(if signature.contains(['@', '\\']) {
+        std::borrow::Cow::Owned(open_kioku_core::csharp_name(signature))
+    } else {
+        std::borrow::Cow::Borrowed(signature)
+    })
+}
+
 /// The text after each place `signature` writes `name` as a declaration's name: after
 /// whitespace, `.` or nothing, and before `<`, `(` or whitespace.
 fn after_names<'s>(signature: &'s str, name: &'s str) -> impl Iterator<Item = &'s str> {
@@ -897,16 +964,15 @@ fn strip_attributes(text: &str) -> &str {
 /// Whether a method's first parameter says `this`: an extension method, however its return type
 /// is written and whatever stands beside `this` (`ref this`, `in this`, `[NotNull] this`).
 pub(crate) fn is_classic_extension(method: &Symbol) -> bool {
-    method
-        .signature
-        .as_deref()
-        .and_then(|signature| parameter_list(signature, &method.name))
-        .and_then(|(_, list)| split_top_level(list).next())
-        .is_some_and(|first| {
-            strip_attributes(first)
-                .split_whitespace()
-                .any(|word| word == "this")
-        })
+    header(method).is_some_and(|signature| {
+        parameter_list(&signature, &method.name)
+            .and_then(|(_, list)| split_top_level(list).next())
+            .is_some_and(|first| {
+                strip_attributes(first)
+                    .split_whitespace()
+                    .any(|word| word == "this")
+            })
+    })
 }
 
 fn methods_named<'s>(symbols: &'s SymbolIndex, type_id: &SymbolId, name: &str) -> Vec<&'s Symbol> {
@@ -927,7 +993,8 @@ fn methods_named<'s>(symbols: &'s SymbolIndex, type_id: &SymbolId, name: &str) -
 /// attributes, `this`, `params` and `scoped`, whitespace kept only between two names. `None`
 /// when the signature cannot be read.
 pub(crate) fn signature(method: &Symbol) -> Option<Signature> {
-    let (type_parameters, list) = parameter_list(method.signature.as_deref()?, &method.name)?;
+    let header = header(method)?;
+    let (type_parameters, list) = parameter_list(&header, &method.name)?;
     let mut parameters = Vec::new();
     for parameter in split_top_level(list) {
         let parameter = parameter.trim();

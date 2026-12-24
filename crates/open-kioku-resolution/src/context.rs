@@ -8,7 +8,7 @@ use open_kioku_languages::semantics::LanguageSemantics;
 use open_kioku_semantic_model::{ImportBinding, SemanticRepository, GLOB_IMPORT_LOCAL_NAME};
 
 /// Scope id the import registry gives a binding whose site recorded no scope.
-const UNSCOPED_IMPORT: &str = "global";
+pub(crate) const UNSCOPED_IMPORT: &str = "global";
 
 /// What the imports in scope at a use site say about one name.
 #[derive(Debug)]

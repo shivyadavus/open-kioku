@@ -7,17 +7,29 @@
 //! recorded at low confidence with heuristic provenance.
 
 use open_kioku_core::{
-    Confidence, EvidenceSourceType, File, LineRange, Symbol, SymbolId, SymbolKind, Visibility,
+    csharp_name, Confidence, EvidenceSourceType, File, LineRange, Symbol, SymbolId, SymbolKind,
+    Visibility,
 };
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// A C# identifier as the source may spell it: any Unicode letter or `_` first, then letters,
+/// digits, combining marks, connectors and format characters, each of them possibly written as a
+/// Unicode escape, after an optional verbatim `@` (C# spec, "Identifiers"). [`csharp_name`]
+/// reads it as the compiler does.
+const IDENTIFIER: &str = r"@?(?:[\p{L}\p{Nl}_]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})(?:[\p{L}\p{Nl}\p{Mn}\p{Mc}\p{Nd}\p{Pc}\p{Cf}]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*";
+
+/// What a blanked directive line keeps: a mark that a name before it may be followed by its
+/// parameter list in the source (`void` / `#if NET` / `Flush` / `#else` / `FlushLegacy` /
+/// `#endif` / `(..)`).
+const DIRECTIVE: char = '\u{1}';
+
 fn declaration_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(
-            r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|file|static|sealed|abstract|partial|readonly|ref|unsafe|new)\s+)*(class|struct|interface|enum|record)(?:\s+(?:class|struct))?\s+@?([A-Za-z_][A-Za-z0-9_]*)",
-        )
+        Regex::new(&format!(
+            r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|file|static|sealed|abstract|partial|readonly|ref|unsafe|new)\s+)*(class|struct|interface|enum|record)(?:\s+(?:class|struct))?\s+({IDENTIFIER})"
+        ))
         .expect("valid C# declaration pattern")
     })
 }
@@ -25,9 +37,20 @@ fn declaration_pattern() -> &'static Regex {
 fn namespace_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.\s]*?)\s*(;)?\s*(?:\{.*)?$")
-            .expect("valid C# namespace pattern")
+        Regex::new(&format!(
+            r"^\s*namespace\s+({IDENTIFIER}(?:\s*\.\s*{IDENTIFIER})*)\s*(;)?\s*(?:\{{.*)?$"
+        ))
+        .expect("valid C# namespace pattern")
     })
+}
+
+/// The levels of a namespace name as written: `Acme . @Ledger` is `Acme`, `Ledger`.
+fn namespace_levels(written: &str) -> Vec<String> {
+    written
+        .split('.')
+        .map(|level| csharp_name(&level.split_whitespace().collect::<String>()))
+        .filter(|level| !level.is_empty())
+        .collect()
 }
 
 /// What an open brace belongs to.
@@ -80,18 +103,14 @@ fn read(file: &File, content: &str) -> (Vec<Symbol>, Vec<String>) {
             continue;
         }
         if let Some(captures) = namespace_pattern().captures(line) {
-            let levels = captures[1]
-                .split('.')
-                .map(|level| level.split_whitespace().collect::<String>())
-                .filter(|level| !level.is_empty())
-                .collect::<Vec<_>>();
+            let levels = namespace_levels(&captures[1]);
             if captures.get(2).is_some() {
                 file_namespace = levels;
             } else {
                 pending = Some(Frame::Namespace(levels));
             }
         } else if let Some(captures) = declaration_pattern().captures(line) {
-            let name = captures[2].to_string();
+            let name = csharp_name(&captures[2]);
             let kind = if &captures[1] == "interface" {
                 SymbolKind::Interface
             } else {
@@ -161,7 +180,8 @@ fn read(file: &File, content: &str) -> (Vec<Symbol>, Vec<String>) {
 /// types are recorded, none of their members, and only the first branch of each `#if` group.
 ///
 /// Every branch is read here, with comments and literals blanked. `methods` holds every name
-/// written directly before `(` or `<`: every method declaration, a classic extension method
+/// written directly before `(`, `<` or a directive line, in any Unicode letters and read as
+/// [`csharp_name`] reads it: every method declaration, a classic extension method
 /// and a C# 14 extension block's member included, writes its name there, before its parameter
 /// list or its type parameter list, after its return type, a modifier or an attribute. A name
 /// after `.` is a member access or an explicit interface member, which is no extension method,
@@ -178,29 +198,32 @@ pub(crate) fn unread(file: &File, content: &str) -> open_kioku_core::CSharpUnrea
     static EXTENSION: OnceLock<Regex> = OnceLock::new();
     static PARTIAL: OnceLock<Regex> = OnceLock::new();
     static NAMESPACE: OnceLock<Regex> = OnceLock::new();
-    let name = NAME
-        .get_or_init(|| Regex::new(r"@?\b[A-Za-z_][A-Za-z0-9_]*\b").expect("valid name pattern"));
-    // `(this Entry e`, `([NotNull] this Entry e`, `(ref this Entry e`, `(in this Entry e`; not
-    // the `(this)` of an argument.
+    let name = NAME.get_or_init(|| Regex::new(IDENTIFIER).expect("valid name pattern"));
+    // `this` written before a parameter's type, wherever the parameter list starts and whatever
+    // its attributes hold (`([Tag(new[] { 1 })] this Entry e`, `(ref this Entry e`); not
+    // `this.`, `this[`, `this(` or `this)`.
     let this = THIS.get_or_init(|| {
-        Regex::new(r"\(\s*(?:\[[^\]]*\]\s*)*(?:(?:ref|in|scoped|readonly)\s+)*this\s+[A-Za-z_@(]")
-            .expect("valid extension pattern")
+        Regex::new(r"\bthis[\s\x01]+[\p{L}\p{Nl}_@(\\]").expect("valid extension pattern")
     });
-    let extension = EXTENSION
-        .get_or_init(|| Regex::new(r"\bextension\s*[<(]").expect("valid extension block pattern"));
+    let extension = EXTENSION.get_or_init(|| {
+        Regex::new(r"\bextension[\s\x01]*[<(]").expect("valid extension block pattern")
+    });
     let partial = PARTIAL.get_or_init(|| Regex::new(r"\bpartial\b").expect("valid pattern"));
     let namespace = NAMESPACE.get_or_init(|| {
-        Regex::new(r"\bnamespace\s+([A-Za-z_][A-Za-z0-9_.\s]*?)\s*([;{])")
-            .expect("valid namespace pattern")
+        Regex::new(&format!(
+            r"\bnamespace\s+({IDENTIFIER}(?:\s*\.\s*{IDENTIFIER})*)\s*([;{{])"
+        ))
+        .expect("valid namespace pattern")
     });
-    // Directives name symbols, not code: `#if NET8_0_OR_GREATER`.
+    // Directives name symbols, not code: `#if NET8_0_OR_GREATER`. Each leaves a mark where it
+    // stood.
     let code = mask_comments_and_literals(content)
         .lines()
         .map(|line| {
             if line.trim_start().starts_with('#') {
-                ""
+                DIRECTIVE.to_string()
             } else {
-                line
+                line.to_string()
             }
         })
         .collect::<Vec<_>>()
@@ -208,18 +231,16 @@ pub(crate) fn unread(file: &File, content: &str) -> open_kioku_core::CSharpUnrea
     let methods = name
         .find_iter(&code)
         .filter(|found| {
-            code[found.end()..].trim_start().starts_with(['(', '<'])
+            code[found.end()..]
+                .trim_start()
+                .starts_with(['(', '<', DIRECTIVE])
                 && !follows_a_call_token(code[..found.start()].trim_end())
         })
-        .map(|found| found.as_str().trim_start_matches('@').to_string())
+        .map(|found| csharp_name(found.as_str()))
         .collect::<std::collections::BTreeSet<_>>();
     let mut namespaces = Some(std::collections::BTreeSet::new());
     for captures in namespace.captures_iter(&code) {
-        let declared = captures[1]
-            .split('.')
-            .map(|level| level.split_whitespace().collect::<String>())
-            .collect::<Vec<_>>()
-            .join("::");
+        let declared = namespace_levels(&captures[1]).join("::");
         match (&captures[2], namespaces.as_mut()) {
             // A namespace block may sit beside a declaration in the global namespace or in
             // another block, which the text does not settle.

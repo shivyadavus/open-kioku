@@ -216,7 +216,10 @@ pub const PROJECT_RESOLVER_SEMANTICS_VERSION: &str = "project-resolver-v6";
 /// may hold), or `System.Object`'s. A method hides a base method only with the same number of
 /// type parameters and parameter types proven the same types; a constructor call is not proven
 /// while the type has a constructor its source does not write (a struct's parameterless one, a
-/// primary one, a record's copy one); a name a syntax error may hide declares is not proven;
+/// primary one, a record's copy one), and never to a static constructor; same-text parameter
+/// types are the same only under the `using` directives in scope at both declarations, a
+/// namespace block's counting in that block only; a name a syntax error may hide declares is
+/// not proven;
 /// a `using` opens no namespace inside the one it names; and a type parameter comes before a
 /// type of its name. A nested type's bare call reads what the type inherits before the type
 /// around it. v44 indexes hold the old edges. v45 is taken by an open change.
@@ -314,7 +317,10 @@ pub const LANGUAGE_ADAPTER_SEMANTICS_VERSION: &str = "ri3-language-semantics-v1"
 /// (`Vendor.Logging.ILogger`, `global::Acme.Entry`), for a binding, a `new` and a base list; a
 /// v24 index holds its last name only. A C# file parsed with syntax errors records the names
 /// its error regions, or a pattern-only read, may declare (`SyntaxFacts::csharp_unread`); a v24
-/// index records none. v25 and v26 are taken by open changes.
+/// index records none. A C# name is recorded as C# reads it, in a declaration, a call, a type
+/// name and a `using` directive: without a verbatim `@` (one stays before a keyword) and with
+/// its Unicode escapes decoded; a v24 index records it as written. v25 and v26 are taken by
+/// open changes.
 pub const PARSER_SEMANTICS_VERSION: &str = "tier1-parser-semantics-v27";
 
 /// Languages with a relationship adapter. C# joined with parser semantics v24.

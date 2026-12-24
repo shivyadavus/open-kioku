@@ -2361,7 +2361,8 @@ pub struct SyntaxFacts {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CSharpUnread {
     /// Names a lost method, constructor or local function may have: every name written directly
-    /// before `(` or `<`, and not after `.`, in the text a declaration may have been lost from.
+    /// before `(`, `<` or a directive line, and not after `.`, in the text a declaration may have
+    /// been lost from, read as [`csharp_name`] reads it.
     /// Every method declaration writes its name there, before its parameter list or its type
     /// parameter list; a name after `.` is a member access or an explicit interface member.
     pub methods: Vec<String>,
@@ -2393,6 +2394,177 @@ pub struct CSharpLostType {
     pub qualified_name: String,
     /// How many type parameters it declares: `Entry` and `Entry<T>` share a qualified name.
     pub type_parameters: usize,
+}
+
+/// C#'s reserved keywords, which no declaration can be named without an `@`.
+pub const CSHARP_RESERVED_KEYWORDS: &[&str] = &[
+    "abstract",
+    "as",
+    "base",
+    "bool",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "checked",
+    "class",
+    "const",
+    "continue",
+    "decimal",
+    "default",
+    "delegate",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "event",
+    "explicit",
+    "extern",
+    "false",
+    "finally",
+    "fixed",
+    "float",
+    "for",
+    "foreach",
+    "goto",
+    "if",
+    "implicit",
+    "in",
+    "int",
+    "interface",
+    "internal",
+    "is",
+    "lock",
+    "long",
+    "namespace",
+    "new",
+    "null",
+    "object",
+    "operator",
+    "out",
+    "override",
+    "params",
+    "private",
+    "protected",
+    "public",
+    "readonly",
+    "ref",
+    "return",
+    "sbyte",
+    "sealed",
+    "short",
+    "sizeof",
+    "stackalloc",
+    "static",
+    "string",
+    "struct",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "uint",
+    "ulong",
+    "unchecked",
+    "unsafe",
+    "ushort",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "while",
+];
+
+/// A C# name as the compiler reads it, wherever it is written: each identifier of `text` with
+/// its Unicode escapes decoded and its verbatim `@` dropped, so `@Save`, `\u0053ave` and `Save`
+/// are one name (C# spec, "Identifiers"). An identifier that would then read as a reserved
+/// keyword keeps one `@` (`@this` stays `@this`), since it names no keyword.
+pub fn csharp_name(text: &str) -> String {
+    fn is_identifier_char(c: char) -> bool {
+        c == '_' || c.is_alphanumeric()
+    }
+    fn escape(chars: &[char], at: usize) -> Option<(char, usize)> {
+        if chars.get(at) != Some(&'\\') {
+            return None;
+        }
+        let digits = match chars.get(at + 1) {
+            Some('u') => 4,
+            Some('U') => 8,
+            _ => return None,
+        };
+        let hex = chars
+            .get(at + 2..at + 2 + digits)?
+            .iter()
+            .collect::<String>();
+        let decoded = char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?;
+        Some((decoded, 2 + digits))
+    }
+    let chars = text.chars().collect::<Vec<_>>();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < chars.len() {
+        let verbatim = chars[at] == '@'
+            && chars
+                .get(at + 1)
+                .is_some_and(|&next| next == '_' || next.is_alphabetic())
+            || chars[at] == '@' && escape(&chars, at + 1).is_some();
+        let starts = verbatim || is_identifier_char(chars[at]) || escape(&chars, at).is_some();
+        if !starts {
+            out.push(chars[at]);
+            at += 1;
+            continue;
+        }
+        // One whole identifier, so a keyword is told apart only by all of its characters.
+        at += usize::from(verbatim);
+        let mut name = String::new();
+        let mut escaped = false;
+        while at < chars.len() {
+            if let Some((decoded, width)) = escape(&chars, at) {
+                name.push(decoded);
+                escaped = true;
+                at += width;
+            } else if is_identifier_char(chars[at]) {
+                name.push(chars[at]);
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        if (verbatim || escaped) && CSHARP_RESERVED_KEYWORDS.contains(&name.as_str()) {
+            out.push('@');
+        }
+        out.push_str(&name);
+    }
+    out
+}
+
+#[cfg(test)]
+mod csharp_name_tests {
+    use super::csharp_name;
+
+    #[test]
+    fn a_csharp_name_reads_as_the_compiler_reads_it() {
+        assert_eq!(csharp_name("@Save"), "Save");
+        assert_eq!(csharp_name("\\u0053ave"), "Save");
+        assert_eq!(csharp_name("Fl\\u00FCsh"), "Fl\u{fc}sh");
+        assert_eq!(csharp_name("\\U00000046lush"), "Flush");
+        assert_eq!(csharp_name("@\\u0046lush"), "Flush");
+        assert_eq!(csharp_name("Acme.@Ledger.Entry"), "Acme.Ledger.Entry");
+        assert_eq!(
+            csharp_name("global::@Acme.Entry<@T>"),
+            "global::Acme.Entry<T>"
+        );
+        // A keyword written as a name stays apart from the keyword.
+        assert_eq!(csharp_name("@this"), "@this");
+        assert_eq!(csharp_name("\\u0074his"), "@this");
+        assert_eq!(csharp_name("this.Run"), "this.Run");
+        assert_eq!(csharp_name("x\\u0069f"), "xif");
+        // Not a name: a malformed escape and a verbatim string stay as written.
+        assert_eq!(csharp_name("\\u00G1"), "\\u00G1");
+        assert_eq!(csharp_name("@\"a\""), "@\"a\"");
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -1646,8 +1646,14 @@ fn type_member_outcome(
     let mut doubt = None::<String>;
     let mut others = Vec::new();
     for type_id in &type_candidates {
-        let members = find_members_by_name(ctx, type_id, &call.callee_name);
+        let mut members = find_members_by_name(ctx, type_id, &call.callee_name);
         if ctx.language == Language::CSharp {
+            members = crate::csharp_lookup::object_creation_candidates(
+                ctx.symbols,
+                type_id,
+                &call.callee_name,
+                members,
+            );
             if let Some((extra, reason)) = crate::csharp_lookup::member_doubt(
                 ctx.repository,
                 ctx.symbols,

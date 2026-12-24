@@ -1357,3 +1357,467 @@ public class Bag
         "{all:#?}"
     );
 }
+
+/// C# reads a name the same however it is written: with Unicode letters, with a Unicode escape
+/// for any of its characters (`\u0046lush` is `Flush`), after a verbatim `@`, or with a
+/// directive between it and its parameter list (C# spec, "Identifiers", "Pre-processing
+/// directives"). A file read by pattern only may declare an extension method of the name
+/// spelled any of these ways, whatever an attribute before its `this` holds, so a call of the
+/// name its namespace opens is unproven. A type it declares with an escaped name is recorded
+/// under the name, and a name it does not declare is proven as before.
+#[test]
+fn an_extension_a_file_read_by_pattern_declares_is_found_however_its_name_is_written() {
+    let all = edges(&[
+        (
+            "src/Core.cs",
+            r#"namespace P1
+{
+    public interface ISink { void FlushOne(string key); void Close(); }
+    public class Caller { public void Run(ISink s) { s.FlushOne("a", 2); s.Close(); } }
+}
+namespace P2
+{
+    public interface ISink { void Flüsh(string key); }
+    public class Caller { public void Run(ISink s) { s.Flüsh("a", 2); } }
+}
+namespace P3
+{
+    public interface ISink { void FlushThree(string key); }
+    public class Caller { public void Run(ISink s) { s.FlushThree("a", 2); } }
+}
+namespace P4
+{
+    public class TagAttribute : System.Attribute { public TagAttribute(int[] values) { } }
+    public interface ISink { void FlushFour(string key); }
+    public class Caller { public void Run(ISink s) { s.FlushFour("a", 2); } }
+}
+namespace P6
+{
+    public interface ISink { void FlushSix(string key); }
+    public class Caller { public void Run(ISink s) { s.FlushSix("a", 2); } }
+}
+namespace P5
+{
+    using Lib;
+    // `Entry` is `P5.Entry`, which the file read by pattern declares: a type of the namespace
+    // comes before one a `using` opens.
+    public class Caller { public void Run(Entry e) { e.Go(); } }
+}
+namespace Lib
+{
+    public class Entry { public void Go() { } }
+}
+"#,
+        ),
+        ("src/Ext1.cs", EXT1),
+        ("src/Ext2.cs", EXT2),
+        ("src/Ext3.cs", EXT3),
+        ("src/Ext4.cs", EXT4),
+        ("src/Ext6.cs", EXT6),
+        ("src/Entry.cs", ENTRY),
+    ]);
+    assert_eq!(
+        proven_calls(&all),
+        vec!["P1::Caller::Run -> P1::ISink::Close Calls proven"],
+        "{all:#?}"
+    );
+    assert!(
+        all.contains(&"P5::Caller::Run -> P5::Entry UsesType proven".to_string()),
+        "{all:#?}"
+    );
+    assert!(
+        !all.iter().any(|edge| edge.contains("-> Lib::Entry")),
+        "{all:#?}"
+    );
+}
+
+/// A declaration a syntax error hid is found by its name however the name is written: after a
+/// verbatim `@`, with a Unicode escape, or with a directive between it and its parameter list.
+/// Recovery may keep such a name as an error token rather than a name; it counts all the same.
+#[test]
+fn a_declaration_a_syntax_error_may_hide_is_found_however_its_name_is_written() {
+    let all = edges(&[
+        (
+            "src/Core.cs",
+            r#"namespace T1
+{
+    public interface ISink { void FlushOne(string key); void Close(); }
+    public class Caller { public void Run(ISink s) { s.FlushOne("a", 2); s.Close(); } }
+}
+namespace T2
+{
+    public interface ISink { void FlushTwo(string key); }
+    public class Caller { public void Run(ISink s) { s.FlushTwo("a", 2); } }
+}
+namespace T3
+{
+    public interface ISink { void FlushThree(string key); }
+    public class Caller { public void Run(ISink s) { s.FlushThree("a", 2); } }
+}
+"#,
+        ),
+        ("src/Lost1.cs", LOST1),
+        ("src/Lost2.cs", LOST2),
+        ("src/Lost3.cs", LOST3),
+    ]);
+    assert_eq!(
+        proven_calls(&all),
+        vec!["T1::Caller::Run -> T1::ISink::Close Calls proven"],
+        "{all:#?}"
+    );
+}
+
+/// A static constructor runs when its type is first used; no object creation calls it (C#
+/// spec, "Static constructors"). `new Reg()` of a class whose only written constructor is
+/// static binds the parameterless constructor its source does not write, and `new Both(1)`
+/// binds the one instance constructor written.
+#[test]
+fn a_static_constructor_is_never_what_new_calls() {
+    let all = edges(&[(
+        "src/Make.cs",
+        r#"namespace Acme;
+
+public class Reg
+{
+    static Reg() { }
+
+    public void Go() { }
+}
+
+public class Both
+{
+    static Both() { }
+
+    public Both(int n) { }
+}
+
+public class Maker
+{
+    public void Run()
+    {
+        var reg = new Reg();
+        var both = new Both(1);
+    }
+}
+"#,
+    )]);
+    assert_eq!(
+        proven_calls(&all),
+        vec!["Acme::Maker::Run -> Acme::Both::Both Calls proven"],
+        "{all:#?}"
+    );
+}
+
+/// A `using` directive inside a namespace block is in scope in that block only (C# spec, "Using
+/// directives"). Two declarations of one file whose blocks open different namespaces may name
+/// different types with one text, so a method in one hides no method of that text in the other.
+/// In one block, or under the usings of the file, they name one type.
+#[test]
+fn a_using_in_a_namespace_block_is_in_scope_in_that_block_only() {
+    let all = edges(&[
+        (
+            "src/Blocks.cs",
+            r#"namespace S1
+{
+    using V1;
+
+    public class Base { public void Take(Entry e) { } }
+}
+
+namespace S1
+{
+    using V2;
+
+    // `Entry` is `V2.Entry` here: `Take(V1.Entry)` of `Base` is not hidden.
+    public class Derived : Base { public void Take(Entry e) { } }
+
+    public class Caller { public void Run(Derived d, V1.Entry x) { d.Take(x); } }
+}
+"#,
+        ),
+        (
+            "src/OneBlock.cs",
+            r#"namespace S2
+{
+    using V1;
+
+    public class Base { public void Take(Entry e) { } }
+
+    public class Derived : Base { public void Take(Entry e) { } }
+
+    public class Caller { public void Run(Derived d, V1.Entry x) { d.Take(x); } }
+}
+"#,
+        ),
+        (
+            "src/FileUsing.cs",
+            r#"using V1;
+
+namespace S3
+{
+    public class Base { public void Take(Entry e) { } }
+}
+
+namespace S3
+{
+    public class Derived : Base { public void Take(Entry e) { } }
+
+    public class Caller { public void Run(Derived d, V1.Entry x) { d.Take(x); } }
+}
+"#,
+        ),
+    ]);
+    assert_eq!(
+        proven_calls(&all),
+        vec![
+            "S2::Caller::Run -> S2::Derived::Take Calls proven",
+            "S3::Caller::Run -> S3::Derived::Take Calls proven",
+        ],
+        "{all:#?}"
+    );
+}
+
+/// A declaration's name is the name C# reads (C# spec, "Identifiers"): `@Save` and `\u0053ave`
+/// are `Save`, so an extension method, an overload or a primary constructor written either way
+/// is found by every rule a plainly written one is, and its symbol has the plain name. A
+/// keyword written as a name stays apart from the keyword: `@this` is a parameter, not `this`.
+#[test]
+fn a_name_written_with_a_verbatim_at_or_an_escape_is_the_name_it_reads_as() {
+    let all = edges(&[(
+        "src/Names.cs",
+        r#"namespace E2
+{
+    public interface ISink { void Flush(string key); void Purge(string key); void Open(); }
+
+    public static class SinkExtensions
+    {
+        public static void @Flush(this ISink sink, string key, int copies) { }
+
+        public static void \u0050urge(this ISink sink, string key, int copies) { }
+
+        public static void Reopen(this ISink @this) { @this.@Open(); }
+    }
+
+    public class Base
+    {
+        public void @Save(string key, int copies) { }
+
+        public void \u004Coad(string key, int copies) { }
+    }
+
+    public class Derived : Base
+    {
+        public void Save(string key) { }
+
+        public void Load(string key) { }
+    }
+
+    public class @Box(int size)
+    {
+        public Box(string name) : this(0) { }
+    }
+
+    public class Caller
+    {
+        public void Run(ISink s, Derived d)
+        {
+            s.Flush("a", 2);
+            s.Purge("a", 2);
+            d.Save("a", 2);
+            d.Load("a", 2);
+            var box = new Box(1);
+        }
+    }
+}
+"#,
+    )]);
+    assert_eq!(
+        proven_calls(&all),
+        vec!["E2::SinkExtensions::Reopen -> E2::ISink::Open Calls proven"],
+        "{all:#?}"
+    );
+    for name in ["Flush", "Purge"] {
+        let uses = format!("E2::SinkExtensions::{name} -> E2::ISink UsesType proven");
+        assert!(all.contains(&uses), "{uses}: {all:#?}");
+    }
+}
+
+const LOST1: &str = r#"namespace T1.Kept
+{
+    public class Kept { public void Fine() { } }
+}
+
+namespace T1
+{
+    public static class SinkExtensions
+    {
+        public static void @FlushOne(this ISink sink, string key, int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;
+
+const LOST2: &str = r#"namespace T2.Kept
+{
+    public class Kept { public void Fine() { } }
+}
+
+namespace T2
+{
+    public static class SinkExtensions
+    {
+        public static void \u0046lushTwo(this ISink sink, string key, int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;
+
+const LOST3: &str = r#"namespace T3.Kept
+{
+    public class Kept { public void Fine() { } }
+}
+
+namespace T3
+{
+    public static class SinkExtensions
+    {
+        public static void
+#if NET
+        FlushThree
+#else
+        FlushThreeLegacy
+#endif
+        (this ISink sink, string key, int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;
+
+const EXT1: &str = r#"namespace P1
+{
+    public static class SinkExtensions
+    {
+        public static void \u0046lushOne(this ISink sink, string key, int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;
+
+const EXT2: &str = r#"namespace P2
+{
+    public static class SinkExtensions
+    {
+        public static void Flüsh(this ISink sink, string key, int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;
+
+const EXT3: &str = r#"namespace P3
+{
+    public static class SinkExtensions
+    {
+        public static void
+#if NET
+        FlushThree
+#else
+        FlushThreeLegacy
+#endif
+        (this ISink sink, string key, int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;
+
+const EXT4: &str = r#"namespace P4
+{
+    public static class SinkExtensions
+    {
+        public static void FlushFour([Tag(new[] { 1 })] this ISink sink, string key, int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;
+
+const EXT6: &str = r#"namespace P6
+{
+    public static class SinkExtensions
+    {
+        public static void @FlushSix(this ISink sink, string key, int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;
+
+const ENTRY: &str = r#"namespace P5
+{
+    public class \u0045ntry
+    {
+        public void Go(int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;

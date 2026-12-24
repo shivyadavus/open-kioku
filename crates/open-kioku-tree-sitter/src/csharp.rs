@@ -11,7 +11,7 @@
 //! `using` directives (`using`) and base lists (`bases`). Each reduces a type to its simple
 //! name: resolution, which knows the namespaces in scope, decides what it refers to.
 
-use open_kioku_core::{LineRange, ScopeKind, SymbolKind, Visibility};
+use open_kioku_core::{csharp_name, LineRange, ScopeKind, SymbolKind, Visibility};
 use tree_sitter::Node;
 
 pub(crate) const FILE_SCOPED_NAMESPACE: &str = "file_scoped_namespace_declaration";
@@ -125,92 +125,11 @@ fn owner_is_a_symbol(node: Node<'_>, source: &[u8], recovered: bool) -> bool {
     }
 }
 
-/// C#'s reserved keywords, which no declaration can be named without an `@`.
-const RESERVED_KEYWORDS: &[&str] = &[
-    "abstract",
-    "as",
-    "base",
-    "bool",
-    "break",
-    "byte",
-    "case",
-    "catch",
-    "char",
-    "checked",
-    "class",
-    "const",
-    "continue",
-    "decimal",
-    "default",
-    "delegate",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "event",
-    "explicit",
-    "extern",
-    "false",
-    "finally",
-    "fixed",
-    "float",
-    "for",
-    "foreach",
-    "goto",
-    "if",
-    "implicit",
-    "in",
-    "int",
-    "interface",
-    "internal",
-    "is",
-    "lock",
-    "long",
-    "namespace",
-    "new",
-    "null",
-    "object",
-    "operator",
-    "out",
-    "override",
-    "params",
-    "private",
-    "protected",
-    "public",
-    "readonly",
-    "ref",
-    "return",
-    "sbyte",
-    "sealed",
-    "short",
-    "sizeof",
-    "stackalloc",
-    "static",
-    "string",
-    "struct",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "uint",
-    "ulong",
-    "unchecked",
-    "unsafe",
-    "ushort",
-    "using",
-    "virtual",
-    "void",
-    "volatile",
-    "while",
-];
-
 fn names_a_keyword(node: Node<'_>, source: &[u8]) -> bool {
     node.child_by_field_name("name")
         .filter(|name| name.kind() == "identifier")
         .and_then(|name| name.utf8_text(source).ok())
-        .is_some_and(|name| RESERVED_KEYWORDS.contains(&name))
+        .is_some_and(|name| open_kioku_core::CSHARP_RESERVED_KEYWORDS.contains(&name))
 }
 
 /// A constructor or finalizer is named after the type declaring it.
@@ -223,11 +142,13 @@ fn names_its_type(node: Node<'_>, source: &[u8]) -> bool {
     }
     let own = node
         .child_by_field_name("name")
-        .and_then(|name| name.utf8_text(source).ok());
+        .and_then(|name| name.utf8_text(source).ok())
+        .map(csharp_name);
     let owner = owner(node)
         .filter(|owner| holds_members(owner.kind()))
         .and_then(|owner| owner.child_by_field_name("name"))
-        .and_then(|name| name.utf8_text(source).ok());
+        .and_then(|name| name.utf8_text(source).ok())
+        .map(csharp_name);
     own.is_some() && own == owner
 }
 
@@ -350,8 +271,8 @@ pub(crate) fn unread(root: Node<'_>, source: &[u8]) -> open_kioku_core::CSharpUn
     }
 }
 
-/// Adds the names `region` writes directly before `(` or `<`, and not after `.`, to `methods`
-/// when `with_methods`. An error region also adds the types it declares: to `placed` with the
+/// Adds the names `region` writes directly before `(`, `<` or a directive, and not after `.`, to
+/// `methods` when `with_methods`, each read as [`csharp_name`] reads it. An error region also adds the types it declares: to `placed` with the
 /// qualified name the region's place gives one written outside every brace of the region, when
 /// `placed` is given, and to `types` otherwise.
 fn scan_names(
@@ -376,16 +297,21 @@ fn scan_names(
             "}" => depth = depth.saturating_sub(1),
             _ => {}
         }
-        if leaf.kind() != "identifier" {
+        // Recovery may keep a name as an error leaf, not an identifier: any token spelled as
+        // a name counts, as the compiler reads it (`@Flush`, `\u0046lush`).
+        let name = csharp_name(text(index));
+        if !is_a_name(&name) {
             continue;
         }
-        let name = text(index);
         let before = index.checked_sub(1).map(text).unwrap_or_default();
-        if with_methods
-            && matches!(text(index + 1), "(" | "<")
-            && !NO_DECLARATION_AFTER.contains(&before)
-        {
-            methods.insert(name.to_string());
+        // A directive may stand between a name and its parameter list (`void` / `#if NET` /
+        // `Flush` / `#else` / `FlushLegacy` / `#endif` / `(..)`).
+        let declares = matches!(text(index + 1), "(" | "<")
+            || leaves
+                .get(index + 1)
+                .is_some_and(|next| next.kind().starts_with('#'));
+        if with_methods && declares && !NO_DECLARATION_AFTER.contains(&before) {
+            methods.insert(name.clone());
         }
         if !region.is_error()
             || !matches!(before, "class" | "struct" | "interface" | "record" | "enum")
@@ -394,14 +320,24 @@ fn scan_names(
         }
         match placed.as_deref_mut() {
             Some(placed) if depth == 0 => placed.push(open_kioku_core::CSharpLostType {
-                qualified_name: qualified_name(region, name, source),
+                qualified_name: qualified_name(region, &name, source),
                 type_parameters: type_parameter_count(&leaves[index + 1..]),
             }),
             _ => {
-                types.insert(name.to_string());
+                types.insert(name);
             }
         }
     }
+}
+
+/// Whether `token`, read as [`csharp_name`] reads it, is a name a declaration can have: a token
+/// that starts as an identifier does, a contextual keyword included, and is no reserved keyword.
+fn is_a_name(token: &str) -> bool {
+    let bare = token.strip_prefix('@').unwrap_or(token);
+    bare.chars()
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && (token.starts_with('@') || !open_kioku_core::CSHARP_RESERVED_KEYWORDS.contains(&bare))
 }
 
 /// Tokens no declaration's name follows. A method, constructor, local function or extension
@@ -521,7 +457,11 @@ fn local_function_is_placed(node: Node<'_>, source: &[u8], recovered: bool) -> b
 
 fn declared(node: Node<'_>, source: &[u8]) -> Option<(String, SymbolKind)> {
     let text = |node: Node<'_>| node.utf8_text(source).ok().map(compact);
-    let name = || node.child_by_field_name("name").and_then(text);
+    let name = || {
+        node.child_by_field_name("name")
+            .and_then(text)
+            .map(|name| csharp_name(&name))
+    };
     let through_interface = |name: String| match explicit_interface(node, source) {
         Some(interface) => format!("{interface}.{name}"),
         None => name,
@@ -529,7 +469,7 @@ fn declared(node: Node<'_>, source: &[u8]) -> Option<(String, SymbolKind)> {
     match node.kind() {
         "namespace_declaration" | FILE_SCOPED_NAMESPACE => {
             let name = node.child_by_field_name("name")?.utf8_text(source).ok()?;
-            Some((squeeze(name), SymbolKind::Package))
+            Some((csharp_name(&squeeze(name)), SymbolKind::Package))
         }
         "class_declaration"
         | "struct_declaration"
@@ -596,7 +536,7 @@ fn explicit_interface(node: Node<'_>, source: &[u8]) -> Option<String> {
     let specifier = node
         .children(&mut cursor)
         .find(|child| child.kind() == "explicit_interface_specifier")?;
-    let interface = unalias(&squeeze(specifier.utf8_text(source).ok()?));
+    let interface = unalias(&csharp_name(&squeeze(specifier.utf8_text(source).ok()?)));
     let interface = interface.trim_end_matches('.');
     (!interface.is_empty()).then(|| interface.to_string())
 }
@@ -770,7 +710,7 @@ pub(crate) fn file_scoped_namespace(unit: Node<'_>) -> Option<Node<'_>> {
 fn name_text(node: Node<'_>, source: &[u8]) -> Option<String> {
     node.child_by_field_name("name")
         .and_then(|name| name.utf8_text(source).ok())
-        .map(compact)
+        .map(|name| csharp_name(&compact(name)))
         .filter(|name| !name.is_empty())
 }
 
@@ -940,7 +880,7 @@ fn type_path(node: Node<'_>, source: &[u8]) -> Option<String> {
         )),
         "alias_qualified_name" => Some(format!(
             "{}::{}",
-            node.child_by_field_name("alias")?.utf8_text(source).ok()?,
+            csharp_name(node.child_by_field_name("alias")?.utf8_text(source).ok()?),
             simple_name(node.child_by_field_name("name")?, source)?
         )),
         "nullable_type" => type_path(node.named_child(0)?, source),
@@ -960,7 +900,7 @@ fn simple_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         "nullable_type" => return simple_name(node.named_child(0)?, source),
         _ => return None,
     };
-    name.utf8_text(source).ok().map(str::to_string)
+    name.utf8_text(source).ok().map(csharp_name)
 }
 
 /// What a call expression calls: the member's name, the text it is reached through (`this`,
@@ -985,6 +925,12 @@ pub(crate) fn call(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Stri
                         .child_by_field_name("expression")
                         .or_else(|| function.child(0))?;
                     let receiver = compact(receiver.utf8_text(source).ok()?);
+                    // A literal is left as written; a name is read as the compiler reads it.
+                    let receiver = if receiver.contains(['"', '\'']) {
+                        receiver
+                    } else {
+                        csharp_name(&receiver)
+                    };
                     (!receiver.is_empty()).then_some((name, Some(receiver), false))
                 }
                 _ => None,
@@ -1026,7 +972,7 @@ pub(crate) fn bindings(
             .then(|| type_path(node, source))
             .flatten()
     };
-    let text = |node: Node<'_>| node.utf8_text(source).ok().map(str::to_string);
+    let text = |node: Node<'_>| node.utf8_text(source).ok().map(csharp_name);
     let untyped = |name: Option<String>| {
         name.into_iter()
             .filter(|name| !name.is_empty() && name != "_")
@@ -1122,7 +1068,7 @@ pub(crate) fn using(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Str
     let alias = node
         .child_by_field_name("name")
         .and_then(|name| name.utf8_text(source).ok())
-        .map(str::to_string);
+        .map(csharp_name);
     let mut cursor = node.walk();
     let target = node
         .named_children(&mut cursor)
@@ -1133,7 +1079,7 @@ pub(crate) fn using(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Str
                 "qualified_name" | "identifier" | "generic_name"
             )
         })?;
-    let target = compact(target.utf8_text(source).ok()?);
+    let target = csharp_name(&compact(target.utf8_text(source).ok()?));
     (!target.is_empty()).then_some((target, alias))
 }
 
