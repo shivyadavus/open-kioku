@@ -4,7 +4,11 @@ ignore = [
     # Candle 0.11 -> gemm 0.19 uses `paste` only as a compile-time macro.
     # RustSec classifies this as unmaintained, not vulnerable, and no maintained
     # compatible gemm release is available through Candle's current dependency.
-    "RUSTSEC-2024-0436"
+    "RUSTSEC-2024-0436",
+    # chrono is unmaintained: an informational advisory with no vulnerability
+    # and no fixed release. Moving to a maintained date-time crate is tracked
+    # in https://github.com/shivyadavus/open-kioku/issues/714.
+    "RUSTSEC-2026-0543"
 ]
 
 [licenses]
