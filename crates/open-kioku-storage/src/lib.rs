@@ -108,6 +108,15 @@ pub trait MetadataStore: Send + Sync {
     }
     fn tests(&self) -> Result<Vec<TestTarget>>;
     fn imports(&self) -> Result<Vec<Import>>;
+    /// The imports one file declares. Stores with an index on `file_id` should override this:
+    /// the default reads every import of the repository.
+    fn imports_for_file(&self, file_id: &FileId) -> Result<Vec<Import>> {
+        Ok(self
+            .imports()?
+            .into_iter()
+            .filter(|import| &import.file_id == file_id)
+            .collect())
+    }
     fn analysis_facts(
         &self,
         _source_type: Option<EvidenceSourceType>,
