@@ -1440,12 +1440,11 @@ fn finalize_relationship_metrics(metrics: &mut RelationshipBenchMetrics) {
     };
     metrics.ambiguity_rate = relationship_ratio(metrics.observed_ambiguous_cases, metrics.cases);
     metrics.unresolved_rate = relationship_ratio(metrics.observed_unresolved_cases, metrics.cases);
-    metrics.average_candidate_count = (metrics.candidate_count_cases > 0).then(|| {
-        metrics.candidate_count_total as f64 / metrics.candidate_count_cases as f64
-    });
-    metrics.candidate_count_compliance = (metrics.candidate_count_expected_cases > 0).then(|| {
-        metrics.candidate_count_matches as f64 / metrics.candidate_count_expected_cases as f64
-    });
+    metrics.average_candidate_count = (metrics.candidate_count_cases > 0)
+        .then_some(metrics.candidate_count_total as f64 / metrics.candidate_count_cases as f64);
+    metrics.candidate_count_compliance = (metrics.candidate_count_expected_cases > 0).then_some(
+        metrics.candidate_count_matches as f64 / metrics.candidate_count_expected_cases as f64,
+    );
     metrics.outcome_compliance = relationship_ratio(metrics.outcome_matches, metrics.outcome_cases);
     metrics.exact_range_compliance = relationship_ratio(metrics.exact_range_matches, metrics.exact_range_cases);
     metrics.proof_compliance = relationship_ratio(metrics.proof_matches, metrics.proof_cases);

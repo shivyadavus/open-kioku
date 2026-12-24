@@ -371,7 +371,8 @@ impl<'a> SemanticIndexManager<'a> {
             current_dir: current,
             rebuild_required: !rebuild_reasons.is_empty(),
             last_rebuilt_at: manifest.as_ref().map(|value| value.created_at.clone()),
-            stale_ratio: (vector_count > 0).then(|| stats.stale_count as f64 / vector_count as f64),
+            stale_ratio: (vector_count > 0)
+                .then_some(stats.stale_count as f64 / vector_count as f64),
             rebuild_reasons,
             manifest,
             notes,

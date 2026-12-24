@@ -4117,7 +4117,7 @@ impl LanguageCoverage {
     /// `indexed` over `considered`; `None` when policy left nothing to consider.
     pub fn percent(&self) -> Option<f64> {
         let considered = self.considered();
-        (considered > 0).then(|| self.indexed as f64 * 100.0 / considered as f64)
+        (considered > 0).then_some(self.indexed as f64 * 100.0 / considered as f64)
     }
 }
 
@@ -4976,7 +4976,7 @@ impl IndexCoverage {
     /// evidence.
     pub fn percent(&self) -> Option<f64> {
         let considered = self.considered();
-        (considered > 0).then(|| self.indexed as f64 * 100.0 / considered as f64)
+        (considered > 0).then_some(self.indexed as f64 * 100.0 / considered as f64)
     }
 
     /// `(considered, indexed)` over programming languages only.
@@ -5010,7 +5010,7 @@ impl IndexCoverage {
     /// warning that always fires stops being read, so the verdict follows the source.
     pub fn programming_percent(&self) -> Option<f64> {
         let (considered, indexed) = self.programming_totals();
-        (considered > 0).then(|| indexed as f64 * 100.0 / considered as f64)
+        (considered > 0).then_some(indexed as f64 * 100.0 / considered as f64)
     }
 
     pub fn below_warn_threshold(&self) -> bool {
