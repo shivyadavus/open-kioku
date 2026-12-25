@@ -28,9 +28,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 mod cargo_facts;
+mod csharp_imports;
+mod csharp_projects;
 mod cycle_memo;
 mod dependency_trees;
 pub mod derived;
+mod dotnet_project;
 mod git_ignore;
 pub mod path_policy;
 mod prune;
@@ -678,11 +681,16 @@ impl Indexer {
         let mut rust_unit_structs = Vec::new();
         let mut rust_type_aliases = Vec::new();
         let mut rust_impl_blocks = Vec::new();
-        // What C# files read through syntax errors may declare unseen (#712).
+        // What each C# file's directives and type names say (#681), and what C# files read
+        // through syntax errors may declare unseen (#712).
+        let mut csharp_facts = HashMap::new();
         let mut csharp_unread = Vec::new();
         for (file, outcome) in files.into_iter().zip(outcomes) {
             match outcome {
                 Ok((mut parsed_file, redacted)) => {
+                    if let Some(facts) = parsed_file.syntax.csharp.take() {
+                        csharp_facts.insert(file.id.clone(), facts);
+                    }
                     if let Some(unread) = parsed_file.syntax.csharp_unread.take() {
                         csharp_unread.push((file.id.clone(), unread));
                     }
@@ -774,18 +782,28 @@ impl Indexer {
             tests.extend(file.tests);
             analysis_facts.extend(file.analysis_facts);
         }
+        use crate::project_model::ProjectModelDiscovery;
+        // The manifest walks skip what discovery skips, `[index] keep_dirs` included.
+        let pruner = prune::DiscoveryPruner::new(&root, config)?;
+        let project_model = open_kioku_semantic_model::ProjectModel::discover_in(&pruner);
+        // Where the .NET project model places each C# file, for the C# name lookup (#681).
+        let csharp_compilations = csharp_projects::place_csharp_files(
+            &project_model.dotnet,
+            &files,
+            &symbols,
+            &csharp_facts,
+        );
         // A parser reads one file: a C# `partial` type's part that omits its accessibility takes
-        // the one another part of the same project declares. A file under no project file (a
-        // shared project's) is left out of the map and joins every project with a part of its type.
+        // the one another part of the same project declares. The project is the one the project
+        // model says compiles the file (#681); a file several projects compile (a linked or
+        // shared project's file) is left out of the map and joins every project with a part of
+        // its type. A file no project file the index read compiles is placed by the nearest
+        // directory holding one, as in a repository whose project files cannot be read.
         let mut msbuild_dirs = HashMap::new();
-        let csharp_projects = files
-            .iter()
-            .filter(|file| file.language == Language::CSharp)
-            .filter_map(|file| {
+        let csharp_projects =
+            csharp_projects::csharp_file_projects(&csharp_compilations, &files, |file| {
                 prune::nearest_msbuild_project(&root, &file.path, &mut msbuild_dirs)
-                    .map(|project| (file.id.clone(), project))
-            })
-            .collect::<HashMap<_, _>>();
+            });
         open_kioku_languages::csharp::unify_partial_type_visibility(&mut symbols, &csharp_projects);
         // Extraction applies the runners' default discovery rules; where a pytest
         // configuration changes them, its Python test files fall back to the test-path rule.
@@ -806,10 +824,6 @@ impl Indexer {
                 .nodes_added(files.len() + symbols.len() + chunks.len() + tests.len()),
         );
 
-        use crate::project_model::ProjectModelDiscovery;
-        // The manifest walks skip what discovery skips, `[index] keep_dirs` included.
-        let pruner = prune::DiscoveryPruner::new(&root, config)?;
-        let project_model = open_kioku_semantic_model::ProjectModel::discover_in(&pruner);
         analysis_facts.extend(cargo_facts::cargo_manifest_facts(&project_model, &files));
         let mut import_registry = imports::ImportRegistry::default();
         let mut file_map: imports::FileMap = HashMap::new();
@@ -842,8 +856,15 @@ impl Indexer {
             .filter(|file| file.language == Language::Rust)
             .map(|file| file.id.clone())
             .collect::<HashSet<_>>();
+        // A C# directive names a namespace, never a module file: the C# name lookup reads the
+        // directives itself (#681), and a module key spelled like a namespace names no file.
+        let csharp_file_ids = files
+            .iter()
+            .filter(|file| file.language == Language::CSharp)
+            .map(|file| file.id.clone())
+            .collect::<HashSet<_>>();
         for site in &import_sites {
-            if rust_file_ids.contains(&site.file_id) {
+            if rust_file_ids.contains(&site.file_id) || csharp_file_ids.contains(&site.file_id) {
                 import_registry.insert_unresolved_site(site);
             } else {
                 import_registry.resolve_site(site, &file_map);
@@ -852,7 +873,12 @@ impl Indexer {
 
         let mut symbol_index = open_kioku_resolution::SymbolIndex::build(symbols.clone());
         symbol_index.record_csharp_unread(csharp_unread);
-        import_registry.resolve_symbols_skipping(&symbol_index, &file_map, &rust_file_ids);
+        // Nor does a C# binding name a file by its module key (#681).
+        let path_unbound_files = rust_file_ids
+            .union(&csharp_file_ids)
+            .cloned()
+            .collect::<HashSet<_>>();
+        import_registry.resolve_symbols_skipping(&symbol_index, &file_map, &path_unbound_files);
 
         let mut scope_index = open_kioku_resolution::ScopeIndex::build(scopes.clone());
         scope_index.record_module_declarations(&module_declarations);
@@ -950,7 +976,7 @@ impl Indexer {
             &scope_index,
             &rust_modules,
         );
-        let resolver_report =
+        let mut resolver_report =
             resolver::resolve_imports(&pruner, &files, &symbols, &imports, &rust_import_targets)?;
         let binding_index = open_kioku_resolution::BindingIndex::build(bindings.clone());
         let mut inheritance_index =
@@ -959,6 +985,7 @@ impl Indexer {
         let mut semantic_repo = open_kioku_semantic_model::SemanticRepository::new();
         semantic_repo.project = project_model;
         semantic_repo.imports = import_registry.index;
+        semantic_repo.csharp = csharp_compilations;
         // Where a trait the index does not know may be in scope, which a method call through a
         // smart pointer must rule out (#639).
         scope_index.record_rust_open_trait_scopes(
@@ -1002,6 +1029,22 @@ impl Indexer {
             );
         }
         inheritance_index.bind_parents_with_repository(&symbol_index, &semantic_repo);
+        // C# `using` directives, placed by the C# name lookup over the project model (#681).
+        let csharp_report = csharp_imports::resolve_csharp_imports(
+            &files,
+            &imports,
+            &csharp_facts,
+            &semantic_repo,
+            &symbol_index,
+            &scope_index,
+            &inheritance_index,
+        );
+        drop(csharp_facts);
+        resolver_report.extend(
+            csharp_report.resolutions,
+            csharp_report.analysis_facts,
+            csharp_report.quality_notes,
+        );
 
         let resolution_mode = config.index.resolution_mode;
         let resolver_fact_count = resolver_report.analysis_facts.len();

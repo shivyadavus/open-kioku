@@ -44,8 +44,8 @@ target/debug/ok status /tmp/open-kioku-proof --markdown
 | --- | ---: |
 | Mode | `full` |
 | Analysis semantics | `Compatible` |
-| Stored semantics fingerprint | `6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589` |
-| Current semantics fingerprint | `6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589` |
+| Stored semantics fingerprint | `8adeb8150900e6095951ba4ecda1ffae94ec6d5bb4d6f403138b1f2057a4cab3` |
+| Current semantics fingerprint | `8adeb8150900e6095951ba4ecda1ffae94ec6d5bb4d6f403138b1f2057a4cab3` |
 | Graph rebuild required | `false` |
 | Files | 5 |
 | Symbols | 8 |
@@ -59,7 +59,7 @@ target/debug/ok status /tmp/open-kioku-proof --markdown
 | SCIP exact references | 0 |
 | Static analysis facts | 22 |
 
-Indexed at `2026-12-24 05:05:59.412320 UTC`.
+Indexed at `2026-12-25 03:09:18.242303 UTC`.
 
 Build systems: `cargo`.
 
@@ -180,9 +180,9 @@ Quality notes (205): scip: 1, symbol_registry_caveat: 139, symbol_registry_unres
 | --- | --- | --- |
 | `pass` | `rustc` | found rustc 1.95.0 |
 | `pass` | `repo` | found .ok directory at /tmp/open-kioku-proof/.ok |
-| `pass` | `index` | 5 files, 8 symbols, indexed at 2026-12-24 05:05:59.412320 UTC |
+| `pass` | `index` | 5 files, 8 symbols, indexed at 2026-12-25 03:09:18.242303 UTC |
 | `pass` | `graph` | relationship graph present |
-| `pass` | `analysis-semantics` | compatible; fingerprint 6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589 |
+| `pass` | `analysis-semantics` | compatible; fingerprint 8adeb8150900e6095951ba4ecda1ffae94ec6d5bb4d6f403138b1f2057a4cab3 |
 | `pass` | `generations` | legacy layout (adopts the generation layout on the next `ok index`) |
 | `pass` | `semantic-lifecycle` | semantic search is disabled in ok.toml (explicit local opt-in) |
 | `warn` | `quality` | SCIP exact references unavailable; 2 tests, 5 imports indexed |

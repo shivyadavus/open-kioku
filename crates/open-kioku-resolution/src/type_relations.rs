@@ -34,20 +34,32 @@ pub(crate) fn collect_parent_type_candidates(
     repository: &SemanticRepository,
     scopes: Option<&ScopeIndex>,
 ) -> Vec<ParentTypeCandidate> {
-    collect_parent_type_candidate_set(child, parent_name, symbols, repository, scopes, None).0
+    let (candidates, _, doubt) =
+        collect_parent_type_candidate_answer(child, parent_name, symbols, repository, scopes, None);
+    // A C# base the lookup cannot settle binds no parent: what is inherited through it is not
+    // known either (#681).
+    match doubt {
+        Some(_) => Vec::new(),
+        None => candidates,
+    }
 }
 
 /// [`collect_parent_type_candidates`], with the files of a module whose file configuration
-/// selects when an import through it reached a candidate (#625). With `inheritance`, a C# base
-/// list also reaches the nested types the enclosing types inherit.
-fn collect_parent_type_candidate_set(
+/// selects when an import through it reached a candidate (#625), and why the C# lookup cannot
+/// settle the candidates when it cannot (#681). With `inheritance`, a C# base list also reaches
+/// the nested types the enclosing types inherit.
+fn collect_parent_type_candidate_answer(
     child: &Symbol,
     parent_name: &str,
     symbols: &SymbolIndex,
     repository: &SemanticRepository,
     scopes: Option<&ScopeIndex>,
     inheritance: Option<&crate::inheritance::InheritanceIndex>,
-) -> (Vec<ParentTypeCandidate>, Option<RustModuleFiles>) {
+) -> (
+    Vec<ParentTypeCandidate>,
+    Option<RustModuleFiles>,
+    Option<String>,
+) {
     let mut configured = None::<RustModuleFiles>;
     let mut candidates = BTreeMap::<String, ParentTypeCandidate>::new();
     let mut add = |target: SymbolId, binding: ParentBindingKind| {
@@ -68,14 +80,22 @@ fn collect_parent_type_candidate_set(
             .rsplit_once("::")
             .map(|(container, _)| container)
             .unwrap_or_default();
-        for (target, via_using) in crate::context::csharp_types_named(
+        // The header says how many type arguments the base is written with (#681).
+        let arity = child.signature.as_deref().and_then(|signature| {
+            crate::csharp_names::csharp_base_arity(signature, &child.name, parent_name)
+        });
+        let answer = crate::csharp_names::csharp_written_type_answer(
             repository,
             symbols,
+            scopes,
             inheritance,
             &child.file_id,
+            child.scope_id.as_ref(),
             within,
             parent_name,
-        ) {
+            arity,
+        );
+        for (target, via_using) in answer.targets {
             // A type is not its own base: `class Entry : Entry<int>` names the generic one.
             if target == child.id {
                 continue;
@@ -89,7 +109,7 @@ fn collect_parent_type_candidate_set(
                 },
             );
         }
-        return (candidates.into_values().collect(), None);
+        return (candidates.into_values().collect(), None, answer.doubt);
     }
 
     if let Some(file_symbols) = symbols.by_file.get(&child.file_id) {
@@ -201,7 +221,7 @@ fn collect_parent_type_candidate_set(
         files.files.sort();
         files.files.dedup();
     }
-    (candidates.into_values().collect(), configured)
+    (candidates.into_values().collect(), configured, None)
 }
 
 pub fn resolve_inheritance_relationship_outcome(
@@ -215,7 +235,7 @@ pub fn resolve_inheritance_relationship_outcome(
             evaluate_candidates(&edge_type, Vec::new()),
         );
     };
-    let (parent_candidates, configured) = collect_parent_type_candidate_set(
+    let (parent_candidates, configured, doubt) = collect_parent_type_candidate_answer(
         child,
         &site.parent_name,
         ctx.symbols,
@@ -370,6 +390,11 @@ pub fn resolve_inheritance_relationship_outcome(
             ),
         },
         None => evaluate_candidates(&edge_type, candidates),
+    };
+    // A C# base the lookup cannot settle is no proven base (#681).
+    let outcome = match doubt {
+        Some(doubt) => outcome.with_doubt(&doubt),
+        None => outcome,
     };
     (edge_type, outcome)
 }
@@ -635,6 +660,17 @@ pub fn resolve_declared_type_use_outcome(
         },
         None => evaluate_candidates(&GraphEdgeType::UsesType, candidates),
     };
+    // Each use of a name written with different numbers of type arguments is one of the types
+    // it names: alternatives, not an ambiguous use (#681).
+    let outcome = match found.alternatives {
+        true => outcome.as_alternatives(),
+        false => outcome,
+    };
+    // A C# type the lookup cannot settle is used, but by no proven edge (#681).
+    let outcome = match &found.doubt {
+        Some(doubt) => outcome.with_doubt(doubt),
+        None => outcome,
+    };
     Some((source, outcome))
 }
 
@@ -760,6 +796,38 @@ mod tests {
         assert_eq!(left.len(), 2);
         assert_eq!(left[0].target.0, "symbol:a");
         assert_eq!(left[1].target.0, "symbol:b");
+    }
+
+    /// A C# base the project model cannot settle binds no parent (#681): the inheritance index
+    /// takes its parents from this collector, and what is inherited through an unsettled base is
+    /// not known.
+    #[test]
+    fn a_doubted_csharp_base_binds_no_parent() {
+        let csharp = |id: &str, name: &str, qualified: &str| Symbol {
+            qualified_name: qualified.into(),
+            language: Language::CSharp,
+            parent_symbol_id: None,
+            scope_id: None,
+            ..symbol(id, name, SymbolKind::Class, None)
+        };
+        let child = csharp("symbol:draft", "Draft", "Acme::Tools::Draft");
+        let parent = csharp("symbol:entry", "Entry", "Acme::Tools::Entry");
+        let namespace = Symbol {
+            kind: SymbolKind::Package,
+            ..csharp("symbol:tools", "Acme.Tools", "Acme::Tools")
+        };
+        let symbols = SymbolIndex::build(vec![namespace, child.clone(), parent]);
+        let mut repo = SemanticRepository::new();
+        repo.csharp.namespaces.insert("Acme".into(), vec![None]);
+        repo.csharp
+            .namespaces
+            .insert("Acme::Tools".into(), vec![None]);
+        let found = collect_parent_type_candidates(&child, "Entry", &symbols, &repo, None);
+        assert_eq!(found.len(), 1, "{found:?}");
+        // The same repository with a project file that compiles none of these files.
+        repo.csharp.modelled = true;
+        let found = collect_parent_type_candidates(&child, "Entry", &symbols, &repo, None);
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

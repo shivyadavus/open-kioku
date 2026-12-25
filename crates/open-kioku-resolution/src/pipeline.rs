@@ -197,6 +197,67 @@ pub fn evaluate_candidates(
 }
 
 impl ResolutionOutcome {
+    /// The outcome with its candidates read as alternatives, each of which the relationship
+    /// may be, rather than as one ambiguous answer: two C# types a name written with different
+    /// numbers of type arguments names (#681). A capped set stays ambiguous.
+    pub fn as_alternatives(self) -> Self {
+        match self {
+            Self::Ambiguous {
+                candidates,
+                reason,
+                candidate_cap_hit: false,
+                ..
+            } => Self::Alternatives { candidates, reason },
+            other => other,
+        }
+    }
+
+    /// The outcome with nothing proven and every candidate kept, for an answer the index cannot
+    /// settle: `doubt` names what it cannot rule out, and is written into every proof so none is
+    /// unique. A proven candidate becomes the one alternative of [`Self::Alternatives`], kept as
+    /// a relationship its proofs leave unproven.
+    pub fn with_doubt(self, doubt: &str) -> Self {
+        let doubted = |mut candidate: ResolutionCandidate| {
+            for proof in &mut candidate.proofs {
+                if !proof.ambiguity.iter().any(|known| known == doubt) {
+                    proof.ambiguity.push(doubt.to_string());
+                }
+            }
+            candidate
+        };
+        match self {
+            Self::Proven { candidate } => Self::Alternatives {
+                candidates: vec![doubted(candidate)],
+                reason: doubt.to_string(),
+            },
+            Self::Alternatives { candidates, reason } => Self::Alternatives {
+                candidates: candidates.into_iter().map(doubted).collect(),
+                reason: format!("{reason}; {doubt}"),
+            },
+            Self::Ambiguous {
+                candidates,
+                reason,
+                candidates_considered,
+                candidate_cap_hit,
+            } => Self::Ambiguous {
+                candidates: candidates.into_iter().map(doubted).collect(),
+                reason,
+                candidates_considered,
+                candidate_cap_hit,
+            },
+            Self::Unresolved {
+                candidates,
+                reason,
+                candidates_considered,
+            } => Self::Unresolved {
+                candidates: candidates.into_iter().map(doubted).collect(),
+                reason,
+                candidates_considered,
+            },
+            external @ Self::External { .. } => external,
+        }
+    }
+
     pub fn candidates_considered(&self) -> usize {
         match self {
             Self::Proven { candidate } => candidate.candidates_considered,

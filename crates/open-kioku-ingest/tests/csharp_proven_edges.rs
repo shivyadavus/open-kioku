@@ -1365,7 +1365,8 @@ public class Bag
 /// spelled any of these ways, whatever an attribute before its `this` holds and however little
 /// space stands after it (`this(int, int) pair`), so a call of the
 /// name its namespace opens is unproven. A type it declares with an escaped name is recorded
-/// under the name, and a name it does not declare is proven as before.
+/// under the name, where its use is found unproven, and a name it does not declare is proven as
+/// before.
 #[test]
 fn an_extension_a_file_read_by_pattern_declares_is_found_however_its_name_is_written() {
     let all = edges(&[
@@ -1430,8 +1431,9 @@ namespace Lib
         vec!["P1::Caller::Run -> P1::ISink::Close Calls proven"],
         "{all:#?}"
     );
+    // Found, but only a pattern named it, which may misread what it declares (#681).
     assert!(
-        all.contains(&"P5::Caller::Run -> P5::Entry UsesType proven".to_string()),
+        all.contains(&"P5::Caller::Run -> P5::Entry UsesType unproven".to_string()),
         "{all:#?}"
     );
     assert!(

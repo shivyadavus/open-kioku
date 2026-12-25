@@ -29,7 +29,14 @@ pub const STABLE_IDENTITY_SEMANTICS_VERSION: &str = "stable-identity-v2";
 /// secret-like and hold no edge into it, and no history row for it. A private-key PEM body in
 /// programming-language source is replaced before it is indexed; earlier versions stored it as
 /// written.
-pub const PROJECT_RESOLVER_SEMANTICS_VERSION: &str = "project-resolver-v6";
+/// v7 (#681): the manifest walk reads the .NET project model: each `.csproj` (SDK-style and
+/// legacy), the `Directory.Build.props` and `Directory.Build.targets` chains and the repository
+/// files they and the project import, `Directory.Packages.props` above it, `packages.config`,
+/// and `.sln`/`.slnx` solutions, for the files each project compiles, the
+/// projects it references, its packages, `<Using>` items, implicit usings and friend
+/// assemblies. A C# `partial` type's parts are grouped by the project compiling them; v6 grouped
+/// them by the nearest directory holding a project file.
+pub const PROJECT_RESOLVER_SEMANTICS_VERSION: &str = "project-resolver-v7";
 /// v3: a Rust `use` path inside the importing file's own crate resolves through that crate's
 /// declared module tree, so its `IMPORTS` edge names the file declaring the module or the item;
 /// v2 resolved such a path against the repository-root `src/` and fell back to the crate root,
@@ -223,7 +230,16 @@ pub const PROJECT_RESOLVER_SEMANTICS_VERSION: &str = "project-resolver-v6";
 /// a `using` opens no namespace inside the one it names; and a type parameter comes before a
 /// type of its name. A nested type's bare call reads what the type inherits before the type
 /// around it. v44 indexes hold the old edges. v45 is taken by an open change.
-pub const RELATIONSHIP_RESOLVER_SEMANTICS_VERSION: &str = "ri3-relationship-resolver-v46";
+///
+/// v47 (#681): a C# type name is looked up only among the types of the projects the file's
+/// project can name, `internal` ones within the project and its friend assemblies; a `global
+/// using` holds in every file of its project and a `using` in a namespace block in that block
+/// only, after the namespace's own types; and what the project model cannot settle (a file no
+/// project compiles, an MSBuild `Condition`, `#if`, a nearer namespace from outside the
+/// repository) leaves the relationship unproven. A C# `using` leads by `IMPORTS` to the files
+/// declaring the types the file names through it, and a using of a namespace the repository
+/// declares is no package dependency. v46 indexes looked names up across every project.
+pub const RELATIONSHIP_RESOLVER_SEMANTICS_VERSION: &str = "ri3-relationship-resolver-v47";
 pub const PROOF_POLICY_SEMANTICS_VERSION: &str = "ri3-proof-policy-v1";
 /// v2: the static `use`-syntax `IMPORTS` edge asserts a module binding only where the syntax
 /// proves one; a Rust in-crate item path carries none, and a glob names the module it opens.
@@ -322,7 +338,13 @@ pub const LANGUAGE_ADAPTER_SEMANTICS_VERSION: &str = "ri3-language-semantics-v1"
 /// formatting characters, and with its Unicode escapes decoded; a v24 index records it as
 /// written. v25 and v26 are taken by
 /// open changes.
-pub const PARSER_SEMANTICS_VERSION: &str = "tier1-parser-semantics-v27";
+///
+/// v28 (#681): a C# file records the namespace block, `global` flag and `#if` context of each
+/// `using` directive, the type names it writes with the scope each is looked up from, the type
+/// parameter and variable names that may stand in for them, its `InternalsVisibleTo`
+/// attributes, its types declared under `#if`, whether a file-scoped namespace declaration
+/// stands under `#if`, and what a syntax error may hide; a v27 index holds none of these.
+pub const PARSER_SEMANTICS_VERSION: &str = "tier1-parser-semantics-v28";
 
 /// Languages with a relationship adapter. C# joined with parser semantics v24.
 const TIER1_LANGUAGES: [&str; 7] = [
