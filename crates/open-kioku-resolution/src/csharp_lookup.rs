@@ -917,14 +917,18 @@ fn type_parameter_names(list: &str) -> Vec<String> {
 
 /// A declaration's header with its names read as the compiler reads them
 /// ([`open_kioku_core::csharp_name`]), as its symbol's name is: `@Save(string @key)` is
-/// `Save(string key)`.
+/// `Save(string key)`, and `Fl` + zero-width joiner + `ushC(..)` is `FlushC(..)`.
 fn header(symbol: &Symbol) -> Option<std::borrow::Cow<'_, str>> {
     let signature = symbol.signature.as_deref()?;
-    Some(if signature.contains(['@', '\\']) {
-        std::borrow::Cow::Owned(open_kioku_core::csharp_name(signature))
-    } else {
-        std::borrow::Cow::Borrowed(signature)
-    })
+    Some(
+        if signature.contains(['@', '\\'])
+            || signature.chars().any(open_kioku_core::is_format_character)
+        {
+            std::borrow::Cow::Owned(open_kioku_core::csharp_name(signature))
+        } else {
+            std::borrow::Cow::Borrowed(signature)
+        },
+    )
 }
 
 /// The text after each place `signature` writes `name` as a declaration's name: after

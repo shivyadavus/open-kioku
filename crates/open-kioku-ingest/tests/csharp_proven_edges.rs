@@ -1474,6 +1474,46 @@ namespace T3
         vec!["T1::Caller::Run -> T1::ISink::Close Calls proven"],
         "{all:#?}"
     );
+    // A soft hyphen cuts `class Lo` + soft hyphen + `g` for the grammar, where C# reads `Log`:
+    // inside `C1`, `Log` may be `C1.Log`, which comes before what `using C0;` opens. `Sink` is
+    // `C0.Sink`. The soft hyphen is put in after, so this file holds no invisible character.
+    let log_type = "namespace C1 { public class Lo{SOFT HYPHEN}g { public void Write() { } } }\n"
+        .replace("{SOFT HYPHEN}", "\u{ad}");
+    let cut = edges(&[
+        ("src/LogType.cs", log_type.as_str()),
+        (
+            "src/Core.cs",
+            r#"namespace C0
+{
+    public class Log { public void Write() { } }
+    public class Sink { public void Write() { } }
+}
+"#,
+        ),
+        (
+            "src/UseLog.cs",
+            r#"using C0;
+
+namespace C1
+{
+    public class User
+    {
+        public void Run(Log l) { l.Write(); }
+        public void Keep(Sink k) { k.Write(); }
+    }
+}
+"#,
+        ),
+    ]);
+    assert!(proven_from(&cut, "C1::User::Run ").is_empty(), "{cut:#?}");
+    assert_eq!(
+        proven_from(&cut, "C1::User::Keep "),
+        vec![
+            "C1::User::Keep -> C0::Sink UsesType proven",
+            "C1::User::Keep -> C0::Sink::Write Calls proven",
+        ],
+        "{cut:#?}"
+    );
 }
 
 /// A static constructor runs when its type is first used; no object creation calls it (C#
@@ -1645,27 +1685,37 @@ fn a_name_written_with_a_verbatim_at_or_an_escape_is_the_name_it_reads_as() {
         vec!["E2::SinkExtensions::Reopen -> E2::ISink::Open Calls proven"],
         "{all:#?}"
     );
-    // C# removes a formatting character from a name before comparing it: `Fl\u00ADushA` and
-    // `Fl` + soft hyphen + `ushB` are `FlushA` and `FlushB`.
-    // The soft hyphen is put in after, so this file holds no invisible character.
+    // C# removes a formatting character from a name before comparing it: `Fl\u00ADushA`,
+    // `Fl` + soft hyphen + `ushB` and `Fl` + zero-width joiner + `ushC` are `FlushA`, `FlushB`
+    // and `FlushC`. The grammar cuts a name at the soft hyphen and keeps the joiner in it. The
+    // characters are put in after, so this file holds no invisible character.
     let format_source = r#"namespace E3
 {
-    public interface ISink { void FlushA(string key); void FlushB(string key); void Close(); }
+    public interface ISink
+    {
+        void FlushA(string key);
+        void FlushB(string key);
+        void FlushC(string key);
+        void Close();
+    }
 
     public static class SinkExtensions
     {
         public static void Fl\u00ADushA(this ISink sink, string key, int copies) { }
 
         public static void Fl{SOFT HYPHEN}ushB(this ISink sink, string key, int copies) { }
+
+        public static void Fl{ZERO WIDTH JOINER}ushC(this ISink sink, string key, int copies) { }
     }
 
     public class Caller
     {
-        public void Run(ISink s) { s.FlushA("a", 2); s.FlushB("a", 2); s.Close(); }
+        public void Run(ISink s) { s.FlushA("a", 2); s.FlushB("a", 2); s.FlushC("a", 2); s.Close(); }
     }
 }
 "#
-    .replace("{SOFT HYPHEN}", "\u{ad}");
+    .replace("{SOFT HYPHEN}", "\u{ad}")
+    .replace("{ZERO WIDTH JOINER}", "\u{200d}");
     let format = edges(&[("src/Format.cs", format_source.as_str())]);
     assert_eq!(
         proven_calls(&format),
