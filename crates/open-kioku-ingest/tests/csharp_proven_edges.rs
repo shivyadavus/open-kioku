@@ -1362,7 +1362,8 @@ public class Bag
 /// for any of its characters (`\u0046lush` is `Flush`), after a verbatim `@`, or with a
 /// directive between it and its parameter list (C# spec, "Identifiers", "Pre-processing
 /// directives"). A file read by pattern only may declare an extension method of the name
-/// spelled any of these ways, whatever an attribute before its `this` holds, so a call of the
+/// spelled any of these ways, whatever an attribute before its `this` holds and however little
+/// space stands after it (`this(int, int) pair`), so a call of the
 /// name its namespace opens is unproven. A type it declares with an escaped name is recorded
 /// under the name, and a name it does not declare is proven as before.
 #[test]
@@ -1391,6 +1392,13 @@ namespace P4
     public interface ISink { void FlushFour(string key); }
     public class Caller { public void Run(ISink s) { s.FlushFour("a", 2); } }
 }
+namespace P7
+{
+    // The index reads no parameter type of a file read by pattern only, so it cannot tell that
+    // the extension `FlushSeven` takes a tuple, not an `ISink`: the call stays unproven.
+    public interface ISink { void FlushSeven(string key); }
+    public class Caller { public void Run(ISink s) { s.FlushSeven("a"); } }
+}
 namespace P6
 {
     public interface ISink { void FlushSix(string key); }
@@ -1414,6 +1422,7 @@ namespace Lib
         ("src/Ext3.cs", EXT3),
         ("src/Ext4.cs", EXT4),
         ("src/Ext6.cs", EXT6),
+        ("src/Ext7.cs", EXT7),
         ("src/Entry.cs", ENTRY),
     ]);
     assert_eq!(
@@ -1636,10 +1645,99 @@ fn a_name_written_with_a_verbatim_at_or_an_escape_is_the_name_it_reads_as() {
         vec!["E2::SinkExtensions::Reopen -> E2::ISink::Open Calls proven"],
         "{all:#?}"
     );
+    // C# removes a formatting character from a name before comparing it: `Fl\u00ADushA` and
+    // `Fl` + soft hyphen + `ushB` are `FlushA` and `FlushB`.
+    // The soft hyphen is put in after, so this file holds no invisible character.
+    let format_source = r#"namespace E3
+{
+    public interface ISink { void FlushA(string key); void FlushB(string key); void Close(); }
+
+    public static class SinkExtensions
+    {
+        public static void Fl\u00ADushA(this ISink sink, string key, int copies) { }
+
+        public static void Fl{SOFT HYPHEN}ushB(this ISink sink, string key, int copies) { }
+    }
+
+    public class Caller
+    {
+        public void Run(ISink s) { s.FlushA("a", 2); s.FlushB("a", 2); s.Close(); }
+    }
+}
+"#
+    .replace("{SOFT HYPHEN}", "\u{ad}");
+    let format = edges(&[("src/Format.cs", format_source.as_str())]);
+    assert_eq!(
+        proven_calls(&format),
+        vec!["E3::Caller::Run -> E3::ISink::Close Calls proven"],
+        "{format:#?}"
+    );
     for name in ["Flush", "Purge"] {
         let uses = format!("E2::SinkExtensions::{name} -> E2::ISink UsesType proven");
         assert!(all.contains(&uses), "{uses}: {all:#?}");
     }
+}
+
+/// `dynamic`, `nint` and `nuint` are contextual keywords: where lookup finds a type of the name,
+/// the name is that type (C# spec, "The dynamic type", "Native sized integers"). In a repository
+/// that declares such a type, `Take(dynamic d)` in two namespaces may take two types, so the
+/// derived `Take` hides no base `Take` of that text. Where none is declared, each is the built-in
+/// type and the derived method hides the base one.
+#[test]
+fn a_contextual_type_keyword_may_name_a_type_the_source_declares() {
+    let declared = edges(&[(
+        "src/Dyn.cs",
+        r#"namespace L
+{
+    public class dynamic { }
+    public class nint { }
+    public class Base { public void Take(dynamic d) { } public void Put(nint n) { } }
+}
+
+namespace R
+{
+    public class dynamic { }
+    public class nint { }
+    public class Derived : L.Base { public void Take(dynamic d) { } public void Put(nint n) { } }
+
+    // Binds `L.Base.Take(L.dynamic)` and `L.Base.Put(L.nint)`.
+    public class Caller
+    {
+        public void Run(Derived d) { d.Take(new L.dynamic()); d.Put(new L.nint()); }
+    }
+}
+"#,
+    )]);
+    let into_take_or_put = |all: &[String]| {
+        proven_calls(all)
+            .into_iter()
+            .filter(|edge| edge.contains("::Take ") || edge.contains("::Put "))
+            .collect::<Vec<_>>()
+    };
+    assert!(into_take_or_put(&declared).is_empty(), "{declared:#?}");
+    let built_in = edges(&[(
+        "src/Dyn.cs",
+        r#"namespace L
+{
+    public class Base { public void Take(dynamic d) { } public void Put(nint n) { } }
+}
+
+namespace R
+{
+    public class Derived : L.Base { public void Take(dynamic d) { } public void Put(nint n) { } }
+
+    public class Caller { public void Run(Derived d) { d.Take(1); d.Put(1); } }
+}
+"#,
+    )]);
+    assert_eq!(
+        into_take_or_put(&built_in),
+        vec![
+            "R::Caller::Run -> R::Derived::Put Calls proven",
+            "R::Caller::Run -> R::Derived::Take Calls proven",
+        ],
+        "{built_in:#?}"
+    );
 }
 
 const LOST1: &str = r#"namespace T1.Kept
@@ -1793,6 +1891,23 @@ const EXT6: &str = r#"namespace P6
     public static class SinkExtensions
     {
         public static void @FlushSix(this ISink sink, string key, int copies)
+        {
+#if NET
+            if (copies > 0) {
+#else
+            if (copies < 0) {
+#endif
+            }
+        }
+    }
+}
+"#;
+
+const EXT7: &str = r#"namespace P7
+{
+    public static class SinkExtensions
+    {
+        public static void FlushSeven(this(int, int) pair, string key)
         {
 #if NET
             if (copies > 0) {

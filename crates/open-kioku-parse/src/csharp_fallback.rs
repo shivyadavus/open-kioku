@@ -200,10 +200,11 @@ pub(crate) fn unread(file: &File, content: &str) -> open_kioku_core::CSharpUnrea
     static NAMESPACE: OnceLock<Regex> = OnceLock::new();
     let name = NAME.get_or_init(|| Regex::new(IDENTIFIER).expect("valid name pattern"));
     // `this` written before a parameter's type, wherever the parameter list starts and whatever
-    // its attributes hold (`([Tag(new[] { 1 })] this Entry e`, `(ref this Entry e`); not
-    // `this.`, `this[`, `this(` or `this)`.
+    // its attributes hold (`([Tag(new[] { 1 })] this Entry e`, `(ref this Entry e`), a tuple
+    // type included with no space before it (`this(int, int) pair`); not `this.`, `this[` or
+    // `this)`. It also matches a `this(..)` call or initializer, which only widens the doubt.
     let this = THIS.get_or_init(|| {
-        Regex::new(r"\bthis[\s\x01]+[\p{L}\p{Nl}_@(\\]").expect("valid extension pattern")
+        Regex::new(r"\bthis\b[\s\x01]*[\p{L}\p{Nl}_@(\\]").expect("valid extension pattern")
     });
     let extension = EXTENSION.get_or_init(|| {
         Regex::new(r"\bextension[\s\x01]*[<(]").expect("valid extension block pattern")

@@ -245,6 +245,11 @@ pub(crate) fn unread(root: Node<'_>, source: &[u8]) -> open_kioku_core::CSharpUn
         pending.extend(node.children(&mut cursor));
     }
     let mut placed = Vec::new();
+    methods.extend(
+        errors
+            .iter()
+            .filter_map(|error| name_through_formatting(*error, source)),
+    );
     for error in &errors {
         // After a moved brace no error node stands where it is known to.
         let place = (!braces_moved).then_some(&mut placed);
@@ -328,6 +333,33 @@ fn scan_names(
             }
         }
     }
+}
+
+/// The name an error node holding a formatting character cuts in two, when a `(` or `<` follows
+/// it: the grammar ends a name at a formatting character and skips what follows, where C# reads
+/// on through it (`Fl` + soft hyphen + `ushB(` declares `FlushB`).
+fn name_through_formatting(error: Node<'_>, source: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(source).ok()?;
+    let inside = text.get(error.start_byte()..error.end_byte())?;
+    if !inside.chars().any(open_kioku_core::is_format_character) {
+        return None;
+    }
+    let part = |c: char| c == '_' || c.is_alphanumeric() || open_kioku_core::is_format_character(c);
+    let start = text[..error.start_byte()]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| part(c))
+        .last()
+        .map_or(error.start_byte(), |(at, _)| at);
+    let rest = &text[error.end_byte()..];
+    let end = error.end_byte()
+        + rest
+            .char_indices()
+            .find(|&(_, c)| !part(c))
+            .map_or(rest.len(), |(at, _)| at);
+    let follows = text[end..].trim_start().starts_with(['(', '<']);
+    let name = csharp_name(&text[start..end]);
+    (follows && is_a_name(&name)).then_some(name)
 }
 
 /// Whether `token`, read as [`csharp_name`] reads it, is a name a declaration can have: a token

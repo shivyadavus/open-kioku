@@ -673,6 +673,10 @@ const PREDEFINED_TYPES: &[&str] = &[
     "nuint", "object", "sbyte", "short", "string", "uint", "ulong", "ushort", "void",
 ];
 
+/// The predefined types C# names by a contextual keyword, not a reserved one: a type the source
+/// declares of the name comes first (C# spec, "The dynamic type", "Native sized integers").
+const CONTEXTUAL_TYPES: &[&str] = &["dynamic", "nint", "nuint"];
+
 /// What deciding whether two type names name one type reads.
 struct Reading<'a> {
     repository: &'a SemanticRepository,
@@ -712,7 +716,16 @@ impl Reading<'_> {
         written: &str,
     ) -> bool {
         if PREDEFINED_TYPES.contains(&written) {
-            return true;
+            // `dynamic`, `nint` and `nuint` are contextual keywords: where lookup finds a type
+            // of the name, the name is that type, which another place may not reach.
+            return !(CONTEXTUAL_TYPES.contains(&written)
+                && self.symbols.by_name.get(written).is_some_and(|ids| {
+                    ids.iter()
+                        .filter_map(|id| self.symbols.get(id))
+                        .any(|symbol| {
+                            matches!(symbol.kind, SymbolKind::Class | SymbolKind::Interface)
+                        })
+                }));
         }
         let first = written.split(['.', ':']).next().unwrap_or(written);
         let of_method = |signature: &Signature| {

@@ -318,8 +318,9 @@ pub const LANGUAGE_ADAPTER_SEMANTICS_VERSION: &str = "ri3-language-semantics-v1"
 /// v24 index holds its last name only. A C# file parsed with syntax errors records the names
 /// its error regions, or a pattern-only read, may declare (`SyntaxFacts::csharp_unread`); a v24
 /// index records none. A C# name is recorded as C# reads it, in a declaration, a call, a type
-/// name and a `using` directive: without a verbatim `@` (one stays before a keyword) and with
-/// its Unicode escapes decoded; a v24 index records it as written. v25 and v26 are taken by
+/// name and a `using` directive: without a verbatim `@` (one stays before a keyword) or its
+/// formatting characters, and with its Unicode escapes decoded; a v24 index records it as
+/// written. v25 and v26 are taken by
 /// open changes.
 pub const PARSER_SEMANTICS_VERSION: &str = "tier1-parser-semantics-v27";
 

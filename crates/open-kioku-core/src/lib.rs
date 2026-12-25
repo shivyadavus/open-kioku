@@ -2478,28 +2478,43 @@ pub const CSHARP_RESERVED_KEYWORDS: &[&str] = &[
 ];
 
 /// A C# name as the compiler reads it, wherever it is written: each identifier of `text` with
-/// its Unicode escapes decoded and its verbatim `@` dropped, so `@Save`, `\u0053ave` and `Save`
+/// its Unicode escapes decoded, its formatting characters removed and its verbatim `@` dropped, so `@Save`, `\u0053ave` and `Save`
 /// are one name (C# spec, "Identifiers"). An identifier that would then read as a reserved
 /// keyword keeps one `@` (`@this` stays `@this`), since it names no keyword.
 pub fn csharp_name(text: &str) -> String {
     fn is_identifier_char(c: char) -> bool {
         c == '_' || c.is_alphanumeric()
     }
+    /// One `\uXXXX` or `\UXXXXXXXX` escape at `at`: the character and the width it is written
+    /// in. Two `\u` escapes of a UTF-16 surrogate pair are one character; a lone surrogate or a
+    /// malformed escape is none, and stays as written.
     fn escape(chars: &[char], at: usize) -> Option<(char, usize)> {
-        if chars.get(at) != Some(&'\\') {
-            return None;
+        fn unit(chars: &[char], at: usize) -> Option<(u32, usize)> {
+            if chars.get(at) != Some(&'\\') {
+                return None;
+            }
+            let digits = match chars.get(at + 1) {
+                Some('u') => 4,
+                Some('U') => 8,
+                _ => return None,
+            };
+            let hex = chars.get(at + 2..at + 2 + digits)?;
+            if !hex.iter().all(char::is_ascii_hexdigit) {
+                return None;
+            }
+            let value = u32::from_str_radix(&hex.iter().collect::<String>(), 16).ok()?;
+            Some((value, 2 + digits))
         }
-        let digits = match chars.get(at + 1) {
-            Some('u') => 4,
-            Some('U') => 8,
-            _ => return None,
-        };
-        let hex = chars
-            .get(at + 2..at + 2 + digits)?
-            .iter()
-            .collect::<String>();
-        let decoded = char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?;
-        Some((decoded, 2 + digits))
+        let (value, width) = unit(chars, at)?;
+        if (0xD800..0xDC00).contains(&value) && width == 6 {
+            let (low, low_width) = unit(chars, at + width)?;
+            if low_width != 6 || !(0xDC00..0xE000).contains(&low) {
+                return None;
+            }
+            let combined = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
+            return Some((char::from_u32(combined)?, width + low_width));
+        }
+        Some((char::from_u32(value)?, width))
     }
     let chars = text.chars().collect::<Vec<_>>();
     let mut out = String::with_capacity(text.len());
@@ -2522,11 +2537,16 @@ pub fn csharp_name(text: &str) -> String {
         let mut escaped = false;
         while at < chars.len() {
             if let Some((decoded, width)) = escape(&chars, at) {
-                name.push(decoded);
+                // A formatting character is no part of the name, written or escaped.
+                if !is_format_character(decoded) {
+                    name.push(decoded);
+                }
                 escaped = true;
                 at += width;
             } else if is_identifier_char(chars[at]) {
                 name.push(chars[at]);
+                at += 1;
+            } else if !name.is_empty() && is_format_character(chars[at]) {
                 at += 1;
             } else {
                 break;
@@ -2538,6 +2558,36 @@ pub fn csharp_name(text: &str) -> String {
         out.push_str(&name);
     }
     out
+}
+
+/// Whether `c` is a Unicode formatting character (general category Cf), which C# removes from
+/// an identifier before comparing it (C# spec, "Identifiers"): a soft hyphen, a zero-width
+/// joiner, a bidirectional mark.
+pub fn is_format_character(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 #[cfg(test)]
@@ -2564,6 +2614,27 @@ mod csharp_name_tests {
         // Not a name: a malformed escape and a verbatim string stay as written.
         assert_eq!(csharp_name("\\u00G1"), "\\u00G1");
         assert_eq!(csharp_name("@\"a\""), "@\"a\"");
+    }
+
+    #[test]
+    fn a_csharp_name_drops_its_formatting_characters() {
+        // Formatting characters are no part of a name, written or escaped.
+        assert_eq!(csharp_name("Fl\u{ad}ushA"), "FlushA");
+        assert_eq!(csharp_name("Fl\\u00ADushB"), "FlushB");
+        assert_eq!(csharp_name("Save\u{200d}"), "Save");
+    }
+
+    #[test]
+    fn a_csharp_name_decodes_a_surrogate_pair_and_keeps_a_lone_surrogate() {
+        // A surrogate pair written as two escapes is one character; a lone surrogate stays as
+        // written, and no escape panics.
+        assert_eq!(csharp_name("\\uD835\\uDC00x"), "\u{1d400}x");
+        assert_eq!(csharp_name("a\\uD835b"), "a\\uD835b");
+        assert_eq!(csharp_name("a\\uDC00"), "a\\uDC00");
+        assert_eq!(csharp_name("a\\uD835\\u0041"), "a\\uD835A");
+        assert_eq!(csharp_name("a\\U0000D835"), "a\\U0000D835");
+        assert_eq!(csharp_name("a\\uD835\\u"), "a\\uD835\\u");
+        assert_eq!(csharp_name("a\\U+0041"), "a\\U+0041");
     }
 }
 
