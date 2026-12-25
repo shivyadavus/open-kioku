@@ -283,6 +283,8 @@ fn csharp_calls_and_type_relationships_are_resolved_through_namespaces_and_using
         vec![
             // A bare call to a member of the same type.
             "Ledger/Reconciler.cs Reconciler::Reconcile -> Reconciler::Within CALLS",
+            // `using Acme.Ledger;` leads to the file declaring the `Reconciler` it names (#681).
+            "Reports/Summary.cs  -> Ledger/Reconciler.cs IMPORTS",
             // A field's type, named through `using Acme.Ledger;`, and a call through it. The
             // `Reconciler` of namespace `Other` is not a candidate, and `Elsewhere.Loose`, which
             // opens neither namespace, is a dependent of neither.
@@ -425,6 +427,106 @@ fn csharp_symbols_are_found_through_search_cli_and_mcp() {
     let cli: serde_json::Value = serde_json::from_slice(&cli).expect("symbol def is JSON");
     assert_eq!(cli["other_definitions"], 1, "{cli:#}");
 
+    std::fs::remove_dir_all(&temp).unwrap();
+}
+
+/// A C# name is looked up among the types of the projects the file's project can name (#681):
+/// the web project's `global using Acme.Ledger;` reaches both parts of the partial `Book` and
+/// `Entry` in the project it references, as an `IMPORTS` route and as proven type uses, while
+/// `using Acme.Reports;` names a project the web project does not reference, so its `Statement`
+/// is no proven dependency. CLI `path` and MCP `dependency_path` agree.
+#[test]
+fn csharp_using_edges_follow_the_solutions_project_references() {
+    let temp = std::env::temp_dir().join(format!(
+        "kioku-test-csharp-solution-{}",
+        uuid::Uuid::new_v4()
+    ));
+    copy_dir_recursive(&fixture_dir("csharp-solution-fixture"), &temp);
+    for args in [["init", "."], ["index", "."]] {
+        common::ok_command()
+            .current_dir(&temp)
+            .args(args)
+            .assert()
+            .success();
+    }
+    let endpoint = "src/Acme.Web/PostingEndpoint.cs";
+    let path = |to: &str| -> serde_json::Value {
+        let output = common::ok_command()
+            .current_dir(&temp)
+            .args(["--json", "path", endpoint, to])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&output).expect("path is JSON")
+    };
+    for part in [
+        "src/Acme.Ledger/Book.cs",
+        "src/Acme.Ledger/Book.Audit.cs",
+        "src/Acme.Ledger/Entry.cs",
+    ] {
+        let route = path(part);
+        assert_eq!(
+            route["route_authority"], "authoritative",
+            "{part}: {route:#}"
+        );
+        let edges = route["edges"].as_array().expect("a route has edges");
+        assert_eq!(edges.len(), 1, "{part}: {route:#}");
+        assert_eq!(edges[0]["edge_type"], "IMPORTS", "{part}: {route:#}");
+        let mcp = mcp_call(
+            &temp,
+            "dependency_path",
+            serde_json::json!({ "from": endpoint, "to": part }),
+        );
+        assert_eq!(mcp["edges"], route["edges"], "{part}: {mcp:#}");
+    }
+    // The reports project is not referenced: no proven route reaches its `Statement`.
+    let unreferenced = path("src/Acme.Reports/Statement.cs");
+    assert_ne!(
+        unreferenced["route_authority"], "authoritative",
+        "{unreferenced:#}"
+    );
+    // The proven dependents of a file, by dependent file and edge.
+    let proven = |file: &str| {
+        let output = common::ok_command()
+            .current_dir(&temp)
+            .args(["--json", "impact", "--file", file])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let report: serde_json::Value = serde_json::from_slice(&output).expect("impact is JSON");
+        let mut edges = report["proven_impact"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|edge| {
+                format!(
+                    "{} {}",
+                    edge["path"].as_str().unwrap(),
+                    edge["edge_type"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>();
+        edges.sort();
+        edges.dedup();
+        edges
+    };
+    assert!(
+        proven("src/Acme.Ledger/Entry.cs").contains(&format!("{endpoint} USES_TYPE")),
+        "{:?}",
+        proven("src/Acme.Ledger/Entry.cs")
+    );
+    assert!(
+        !proven("src/Acme.Reports/Statement.cs")
+            .iter()
+            .any(|edge| edge.starts_with(endpoint)),
+        "{:?}",
+        proven("src/Acme.Reports/Statement.cs")
+    );
     std::fs::remove_dir_all(&temp).unwrap();
 }
 

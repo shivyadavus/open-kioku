@@ -16,30 +16,30 @@
           "typescript": "ri3-language-semantics-v1"
         },
         "parser_semantics": {
-          "csharp": "tier1-parser-semantics-v27",
-          "go": "tier1-parser-semantics-v27",
-          "java": "tier1-parser-semantics-v27",
-          "javascript": "tier1-parser-semantics-v27",
-          "python": "tier1-parser-semantics-v27",
-          "rust": "tier1-parser-semantics-v27",
-          "typescript": "tier1-parser-semantics-v27"
+          "csharp": "tier1-parser-semantics-v28",
+          "go": "tier1-parser-semantics-v28",
+          "java": "tier1-parser-semantics-v28",
+          "javascript": "tier1-parser-semantics-v28",
+          "python": "tier1-parser-semantics-v28",
+          "rust": "tier1-parser-semantics-v28",
+          "typescript": "tier1-parser-semantics-v28"
         },
-        "project_resolver_version": "project-resolver-v6",
+        "project_resolver_version": "project-resolver-v7",
         "proof_policy_version": "ri3-proof-policy-v1",
-        "relationship_resolver_version": "ri3-relationship-resolver-v46",
+        "relationship_resolver_version": "ri3-relationship-resolver-v47",
         "stable_identity_version": "stable-identity-v2",
         "version": 1
       },
-      "fingerprint": "6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589"
+      "fingerprint": "8adeb8150900e6095951ba4ecda1ffae94ec6d5bb4d6f403138b1f2057a4cab3"
     },
     "analysis_semantics_status": {
       "affected_components": [],
       "affected_languages": [],
-      "current_fingerprint": "6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589",
+      "current_fingerprint": "8adeb8150900e6095951ba4ecda1ffae94ec6d5bb4d6f403138b1f2057a4cab3",
       "reasons": [],
       "recommended_action": "none",
       "status": "compatible",
-      "stored_fingerprint": "6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589"
+      "stored_fingerprint": "8adeb8150900e6095951ba4ecda1ffae94ec6d5bb4d6f403138b1f2057a4cab3"
     },
     "chunk_count": 1,
     "coverage": {

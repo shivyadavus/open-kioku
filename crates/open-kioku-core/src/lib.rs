@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub mod abstention;
 pub mod analysis_semantics;
 pub mod cargo_manifest;
+pub mod csharp;
 pub mod identity;
 pub mod process;
 pub mod relationship;
@@ -2350,6 +2351,9 @@ pub struct SyntaxFacts {
     /// The Rust `impl` blocks the file writes (#639).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rust_impl_blocks: Vec<RustImplBlock>,
+    /// What a C# file's `using` directives and type names say beyond the facts above (#681).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csharp: Option<csharp::CSharpFileFacts>,
     /// What a C# file read through syntax errors may declare that its symbols do not record
     /// (#712). Set only for a C# file parsed with errors.
     #[serde(default, skip_serializing_if = "Option::is_none")]

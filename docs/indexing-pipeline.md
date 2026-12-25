@@ -9,7 +9,7 @@
 7. Fingerprint indexed files with SHA-256.
 8. Detect language from extension.
 9. Replace secret-like values in data, config, and prose files (YAML, JSON, TOML, Markdown, plain text, and document-corpus files) with `[REDACTED]`, within their lines, so nothing below ever sees the value; unlabelled high-entropy tokens are replaced only in config and data formats, not in prose, and programming-language source is not changed. Rules and limits: `docs/security-model.md`, "Secret-value redaction". The count of files with a replaced value is `IndexQuality.redacted_files`.
-10. Extract imports, symbols, chunks, test candidates, and symbol occurrences. Supported code languages use tree-sitter grammars first and regex heuristics only as fallback. A file with syntax errors falls back whole, except a C# file: its declarations that error recovery left whole and in place are kept at medium confidence, nothing inside an error node is read, a declaration C# could not have written (a keyword name, a constructor not named after its type) is dropped, and patterns name its types, over the source with comments and literals blanked and at low confidence, only when recovery kept none. The coverage line names such files beside the ratio. The parts of a C# `partial` type share the accessibility one part declares, matched within the nearest directory holding an MSBuild project file. A part in no project directory (a shared project's file) joins the parts of every project that has a part of the type, and the parts of a repository without project files are matched across it. Project files are not read yet, so a file one project compiles from inside another project's directory is matched with that other project. A file that cannot be read (removed or permission-denied between discovery and parsing) or that crashes a grammar is dropped from the index, recorded as a `SkipReason::Error` entry in `skip_counts` / `skipped_paths` with source `filesystem` or `parser`, and surfaced as a phase warning. No single file aborts the index.
+10. Extract imports, symbols, chunks, test candidates, and symbol occurrences. Supported code languages use tree-sitter grammars first and regex heuristics only as fallback. A file with syntax errors falls back whole, except a C# file: its declarations that error recovery left whole and in place are kept at medium confidence, nothing inside an error node is read, a declaration C# could not have written (a keyword name, a constructor not named after its type) is dropped, and patterns name its types, over the source with comments and literals blanked and at low confidence, only when recovery kept none. The coverage line names such files beside the ratio. The parts of a C# `partial` type share the accessibility one part declares, matched within the project that compiles each file (see [C# project model](#c-project-model)), wherever the file sits; a file no project file the index read compiles is matched within the nearest directory holding an MSBuild project file. A part several projects compile (a linked or shared project's file) joins the parts of every project that has a part of the type, and the parts of a repository without project files are matched across it. A file that cannot be read (removed or permission-denied between discovery and parsing) or that crashes a grammar is dropped from the index, recorded as a `SkipReason::Error` entry in `skip_counts` / `skipped_paths` with source `filesystem` or `parser`, and surfaced as a phase warning. No single file aborts the index.
 11. Import configured SCIP indexes when present, merging SCIP symbols and occurrences with extracted facts.
 12. Store files, symbols, chunks, tests, imports, and occurrences in SQLite, in one transaction that also removes the previous index manifest.
 13. Build and persist graph nodes and edges in SQLite.
@@ -19,6 +19,107 @@
 17. Produce context, impact, test, and architecture answers from indexed facts.
 
 `ok index` runs every step above. `ok watch` re-indexes changed files incrementally through the same storage traits: it replaces their rows and reconciles the graph in one transaction under the previous manifest, rebuilds the Tantivy index, and publishes the new manifest last; see `docs/storage-model.md`, "Incremental graph updates" and "Publication order".
+
+## C# project model
+
+The manifest walk reads the .NET project model (#681): each `.csproj` (SDK-style and legacy), the
+`Directory.Build.props` and `Directory.Build.targets` MSBuild imports for it (the nearest one
+above, and each one above that it imports), every file of the repository one of these
+`<Import>`s names (a `GetDirectoryNameOfFileAbove` or `GetPathOfFileAbove` path included),
+package versions from the nearest `Directory.Packages.props`, `packages.config`, and
+`.sln`/`.slnx` solutions. Per project it records the files it compiles, the projects it
+references, its packages, its `<Using>` items, implicit usings, and the friend assemblies
+`InternalsVisibleTo` names (an attribute's name read from a concatenated string too).
+`$(MSBuildThisFileDirectory)` is the directory of the file that writes it.
+
+- **Files.** An SDK-style project's default glob below its directory, less `bin/`, `obj/`,
+  hidden directories and `DefaultItemExcludes`; then its `Compile` items in document order: an
+  `Include` adds its files less its `Exclude`, a `Remove` takes out what the items before it
+  added. A legacy project's listed files; a shared project's `.projitems` it imports. A pattern
+  spelling a property the index cannot expand names no file in an `Include`, and in a `Remove`
+  or `Exclude` may take out any file, which is recorded as a doubt.
+- **References.** Transitive for an SDK-style project, as NuGet's restore graph holds them: not
+  through `PrivateAssets="all"`, and not through a reference with
+  `ReferenceOutputAssembly="false"`, which names no type either. A reference with `Aliases`
+  without `global` puts its project's types under those extern aliases only; the projects it
+  references are added as plain references, in the global namespace.
+- **Friends.** An `<InternalsVisibleTo>` item grants only while the SDK writes it as an
+  attribute (`GenerateAssemblyInfo` and `GenerateInternalsVisibleToAttributes`, both on by
+  default; never in a legacy project).
+- **Conditions.** A `Condition` is not evaluated: what it guards counts, marked conditional, as
+  does what a `<Choose>` branch holds (`<Otherwise>` has no `Condition` but applies only where no
+  `<When>` does). A
+  property a `Condition` sets keeps the value the unconditional writes give it (in MSBuild's
+  order), and each value it may take instead is followed, so what it decides (a referenced
+  project's path, whether references are transitive, implicit usings, the default items, the
+  assembly name a friend declaration must match) is conditional too. A friend only a
+  `Condition` or `#if` grants is no sure one.
+
+A C# type name is then looked up as C# looks it up, and only among the types the file's project
+can name: its own and its references', `internal` ones within the project and its friends. A
+name matches only a type with as many type parameters as it is written with type arguments
+(`Entry` is not `Entry<T>`), at every level: a base list's count is read from the type's header,
+any other name's from the counts the file writes it with (a call site does not record its own). Outward from where the name is written, each
+enclosing namespace's own types come before the aliases, then the opened namespaces and the
+accessible nested types of the types `using static` names, of the `using` directives of that
+namespace's block around the name; a `using` in a namespace block holds in that block only, and
+an alias names only a name written without type arguments. An `extern alias` and a `using`
+through it (`using Legacy::Acme.Old;`) reach the projects referenced under that alias. The
+compilation unit comes last, with the project's `global using`s (any file's, `<Using>` items
+and the SDK's implicit usings). An enclosing type's level is the type declaration the name is
+written in (`Holder<T>` is not `Holder`), and holds the nested types that declaration's parts
+declare, then the ones its bases declare (not a `private` one): the base chain is walked by the
+symbol each base list entry is bound to, so `Base<int>` does not inherit what `Base` nests, nor
+one project's `Acme.Core.Base` what another project's does, and a base the lookup cannot settle
+is not read through. A type parameter of an enclosing method or type comes before every level.
+A dotted name (`Vendor.Text.IWriter`, `global::Acme.Entry`) is
+read segment by segment: its first name is looked up outward the same way, as a namespace or a
+type, through aliases and the types of opened namespaces (a `using` opens no namespace inside
+the one it names), and the rest is a member of what it names; `global::` starts at the global
+namespace. A repository with no project file is read as one compilation.
+
+What the lookup cannot settle leaves every relationship through the answer unproven, with the
+reason recorded on its proofs:
+
+- placement: a file no project compiles, one a `Condition` decides, or one a `Compile` item
+  the index cannot expand may take out; projects compiling one file that disagree;
+- references and friends: a reference a `Condition`, a `<Choose>` branch or a conditional
+  property decides; a friend
+  a `Condition`, `#if` or a conditional assembly name decides; a type of the name the project
+  model cannot place (in a file no project compiles, or a project the file's may reference
+  through a reference the index could not resolve) at a level searched first, and a type found
+  only in such a project (with the doubts of the levels searched before its own, not of those
+  further out, which C# would not reach); an `internal` type of the name at a level searched
+  first (a namespace's own, or one a nearer `using` or `using static` brings in) that C# would
+  skip as inaccessible, since a friend declaration a build target writes is
+  not read. Where nothing else answers, such an `internal` type is kept as the unproven answer;
+- `#if` and `Condition`: a directive, a type or a name under `#if`; a `<Using>` item, an alias
+  one or a `Remove` included, or implicit usings a `Condition` decides; a file-scoped namespace
+  declaration under `#if`, whose following declarations the parser may misplace, in the file
+  writing the name or the one declaring the type;
+- outside code: a nearer directive opening a namespace from outside the repository, or one the
+  repository declares only in projects the file's project does not reference, which a package
+  or assembly it references may declare; an extern alias no reference of the project declares;
+  an enclosing namespace a package may add types to (`System`, `Microsoft`, or one a referenced
+  package's name covers, even where a project of the repository is named after it); a base,
+  outside the repository, of an enclosing type, which may declare a nested type of the name;
+- arity: a name the file writes with different numbers of type arguments, which name different
+  types (each use keeps both as unproven alternatives); a member called on a type that names a type of its own name in its base list
+  (`class Bag : Bag<int>`), when that one declares a member of the name too;
+- the parse: a directive a syntax error may hide, and a type declaration it may hide or misplace,
+  by name, in any file read with syntax errors; a type only a pattern named, in
+  a file whose declarations recovery could not keep (one recovery kept whole and in place is
+  exact).
+
+A `using` directive leads by `IMPORTS` to the files declaring the types the file names through
+it, every part of a `partial` type included, and an alias or `using static` to the type it
+names; the edge is proven only where a name in a type position reaches it with nothing in
+doubt. A name only a member-access receiver writes leaves it unproven, and a name two opened
+namespaces declare gives no edge. A directive opening a namespace the repository declares is no
+package dependency; one naming a namespace the repository does not declare is a `DEPENDS_ON`
+package (`System.*` as the standard library). One only projects the file's project cannot name
+declare is an unproven `DEPENDS_ON` package when the project takes a package, and unresolved
+otherwise.
 
 ## Coverage
 

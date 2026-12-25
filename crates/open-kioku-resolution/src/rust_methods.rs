@@ -95,6 +95,8 @@ pub(crate) fn rust_read_declared_type(
         found: TypeCandidates {
             targets: Vec::new(),
             configured: None,
+            doubt: None,
+            alternatives: false,
         },
         aliases: Vec::new(),
         dereferenced: false,

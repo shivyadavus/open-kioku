@@ -1561,22 +1561,70 @@ pub(crate) fn resolve_type_names_member_outcome_with(
 ) -> ResolutionOutcome {
     let mut type_candidates = Vec::new();
     let mut configured = None::<RustModuleFiles>;
+    let mut doubts = Vec::new();
+    let mut alternatives = false;
     for type_name in type_names {
         let found = collect_type_candidate_set(ctx, &call.scope_id, type_name);
+        alternatives |= found.alternatives;
         type_candidates.extend(found.targets.into_iter().map(|(target, _)| target));
         if let Some(files) = found.configured {
             let into = configured.get_or_insert_with(RustModuleFiles::default);
             into.files.extend(files.files);
             into.unread |= files.unread;
         }
+        doubts.extend(found.doubt);
     }
-    type_member_outcome(
+    if ctx.language == Language::CSharp {
+        // `class Entry : Entry<object>`: a member of the name the other one declares may be the
+        // one overload resolution picks, and a call site records no argument to tell (#681).
+        // A constructor is not inherited: `new Entry()` is never the base's.
+        let mut bases = Vec::new();
+        for type_id in &type_candidates {
+            if ctx
+                .symbols
+                .get(type_id)
+                .is_some_and(|symbol| symbol.name == call.callee_name)
+            {
+                continue;
+            }
+            for base in crate::csharp_names::csharp_same_name_bases(ctx.symbols, type_id) {
+                if !bases.contains(&base)
+                    && !find_members_by_name(ctx, &base, &call.callee_name).is_empty()
+                {
+                    bases.push(base);
+                }
+            }
+        }
+        if let Some(name) = bases
+            .first()
+            .and_then(|base| ctx.symbols.get(base))
+            .map(|base| base.name.clone())
+        {
+            doubts.push(format!(
+                "a type `{name}` with another number of type parameters, in a base list with the receiver's type, declares `{}` as well, which overload resolution may pick",
+                call.callee_name
+            ));
+            type_candidates.extend(bases);
+        }
+    }
+    let outcome = type_member_outcome(
         call,
         ctx,
         type_candidates,
         configured,
         receiver_type_proven.then_some(TYPED_RECEIVER),
-    )
+    );
+    // A receiver of one of two types a name written with different numbers of type arguments
+    // names calls a member of one of them: alternatives, not an ambiguous call (#681).
+    let outcome = match alternatives {
+        true => outcome.as_alternatives(),
+        false => outcome,
+    };
+    // The receiver's C# type is one the lookup cannot settle (#681): neither is its member.
+    match doubts.is_empty() {
+        true => outcome,
+        false => outcome.with_doubt(&doubts.join("; ")),
+    }
 }
 
 /// How a receiver's type was read, for the receiver-type proof of a method call on it: the
@@ -2097,7 +2145,12 @@ pub(crate) fn collect_type_candidate_origins(
     scope_id: &ScopeId,
     type_name: &str,
 ) -> Vec<(SymbolId, bool)> {
-    collect_type_candidate_set(ctx, scope_id, type_name).targets
+    let found = collect_type_candidate_set(ctx, scope_id, type_name);
+    // A C# answer the lookup cannot settle proves nothing through a caller that reads no doubt.
+    if found.doubt.is_some() {
+        return Vec::new();
+    }
+    found.targets
 }
 
 /// The type candidates a name reaches in scope.
@@ -2107,6 +2160,12 @@ pub(crate) struct TypeCandidates {
     /// The files of a module whose file configuration selects, when an import through it reached
     /// a candidate (#625): the import names the type in each of them, so it proves none.
     pub(crate) configured: Option<RustModuleFiles>,
+    /// Why the C# lookup cannot settle the candidates (#681): no relationship through them is
+    /// proven.
+    pub(crate) doubt: Option<String>,
+    /// The candidates are alternatives, each of which a use may be, rather than one ambiguous
+    /// answer (a C# name written with different numbers of type arguments, #681).
+    pub(crate) alternatives: bool,
 }
 
 /// [`collect_type_candidate_origins`], with the files of a module whose file configuration
@@ -2129,16 +2188,21 @@ pub(crate) fn collect_type_candidate_set(
         // A C# name is looked up through namespaces, which no file path or import binding
         // stands for: see `csharp_types_named`.
         let within = crate::context::enclosing_qualified_name(ctx.scopes, ctx.symbols, scope_id);
+        let answer = crate::context::csharp_types_named(
+            ctx.repository,
+            ctx.symbols,
+            Some(ctx.scopes),
+            Some(ctx.inheritance),
+            ctx.file_id,
+            Some(scope_id),
+            &within,
+            type_name,
+        );
         return TypeCandidates {
-            targets: crate::context::csharp_types_named(
-                ctx.repository,
-                ctx.symbols,
-                Some(ctx.inheritance),
-                ctx.file_id,
-                &within,
-                type_name,
-            ),
+            targets: answer.targets,
             configured: None,
+            doubt: answer.doubt,
+            alternatives: answer.alternatives,
         };
     }
     if ctx.language == Language::Rust {
@@ -2156,6 +2220,8 @@ pub(crate) fn collect_type_candidate_set(
             return TypeCandidates {
                 targets: types.into_iter().map(|target| (target, false)).collect(),
                 configured: None,
+                doubt: None,
+                alternatives: false,
             };
         }
     } else if let Some(file_symbols) = ctx.symbols.by_file.get(ctx.file_id) {
@@ -2248,6 +2314,8 @@ pub(crate) fn collect_type_candidate_set(
     TypeCandidates {
         targets: candidates.into_values().collect(),
         configured,
+        doubt: None,
+        alternatives: false,
     }
 }
 
@@ -2300,6 +2368,8 @@ fn rust_path_type_candidates(
     Some(TypeCandidates {
         targets: targets.into_iter().map(|target| (target, false)).collect(),
         configured,
+        doubt: None,
+        alternatives: false,
     })
 }
 

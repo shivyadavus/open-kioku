@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use tree_sitter::{Language as TsLanguage, Node, Parser, TreeCursor};
 
 mod csharp;
+mod csharp_names;
 pub mod name_uses;
 
 pub struct ParseContext {
@@ -117,6 +118,10 @@ pub fn parse_file(file: &File, content: &str) -> Result<SyntaxFacts> {
 
     walk(file, content, tree.root_node(), &mut ctx, &mut out);
     out.syntax_errors = syntax_errors;
+    if file.language == Language::CSharp {
+        let facts = out.csharp.get_or_insert_with(Default::default);
+        csharp_names::finish(tree.root_node(), syntax_errors, facts);
+    }
     if syntax_errors && file.language == Language::CSharp {
         out.csharp_unread = Some(csharp::unread(tree.root_node(), content.as_bytes()));
     }
@@ -475,6 +480,7 @@ struct Entered {
 
 fn walk(file: &File, content: &str, node: Node<'_>, ctx: &mut ParseContext, out: &mut SyntaxFacts) {
     // Nothing inside a C# error node is read: recovery decides what it holds, not the source.
+    // What its text may declare is read by `csharp::unread` (#712).
     if file.language == Language::CSharp && node.is_error() {
         return;
     }
@@ -692,8 +698,39 @@ fn enter(
     extract_binding(file, content, node, ctx, out);
     extract_call(file, content, node, ctx, out);
     extract_inheritance(file, content, node, ctx, out);
+    if file.language == Language::CSharp {
+        let namespace = if node.kind() == "using_directive" {
+            csharp_namespace(ctx, out)
+        } else {
+            String::new()
+        };
+        let at = csharp_names::At {
+            scopes: &ctx.scope_stack,
+            namespace,
+            declared: entered.symbol.as_ref(),
+        };
+        let facts = out.csharp.get_or_insert_with(Default::default);
+        csharp_names::read_node(node, content.as_bytes(), at, facts);
+    }
 
     entered
+}
+
+/// The dotted namespace of the innermost C# namespace block the walk has open: `Acme.Ledger`,
+/// or empty outside every one.
+fn csharp_namespace(ctx: &ParseContext, out: &SyntaxFacts) -> String {
+    ctx.symbol_stack
+        .iter()
+        .rev()
+        .find_map(|id| {
+            out.symbols
+                .iter()
+                .rev()
+                .find(|symbol| symbol.id == *id)
+                .filter(|symbol| symbol.kind == SymbolKind::Package)
+        })
+        .map(|symbol| symbol.qualified_name.replace("::", "."))
+        .unwrap_or_default()
 }
 
 /// The package a Java or Go file declares, read from its top-level `package` declaration or

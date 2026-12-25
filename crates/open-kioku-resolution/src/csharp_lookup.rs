@@ -248,11 +248,87 @@ pub(crate) struct BaseChain {
     /// A base the lookup reads is not one type of the repository: outside it, or a name the
     /// repository has several types of. What it declares is unknown.
     pub(crate) open: bool,
+    /// The nearest depth (an index into `depths`) a base the chain cannot read may hold, or
+    /// whose type may declare more than the index read: what is found there or further up may
+    /// not be what C# finds first.
+    pub(crate) open_at: Option<usize>,
+}
+
+/// The parts of the one type `id` is (#681): the declarations of its qualified name with as
+/// many type parameters, compiled into a project its file is compiled into. `Base` and
+/// `Base<T>`, or two projects' `Acme.Core.Base`, share a qualified name and are other types.
+/// A declaration whose header the index did not read is taken as a part.
+pub(crate) fn parts_of(
+    repository: &SemanticRepository,
+    symbols: &SymbolIndex,
+    id: &SymbolId,
+) -> Vec<SymbolId> {
+    let Some(symbol) = symbols.get(id) else {
+        return Vec::new();
+    };
+    let arity = crate::csharp_names::type_arity(symbol);
+    let view = &repository.csharp;
+    let projects = view.owners(&symbol.file_id);
+    csharp_types_at(symbols, &symbol.qualified_name)
+        .into_iter()
+        .filter(|other| {
+            other == id
+                || symbols.get(other).is_some_and(|part| {
+                    let same_arity = match (arity, crate::csharp_names::type_arity(part)) {
+                        (Some(own), Some(theirs)) => own == theirs,
+                        _ => true,
+                    };
+                    let theirs = view.owners(&part.file_id);
+                    let same_project = !view.modelled
+                        || (projects.is_empty() && theirs.is_empty())
+                        || projects.iter().any(|project| theirs.contains(project));
+                    same_arity && same_project
+                })
+        })
+        .collect()
+}
+
+/// The type declaration `symbol`, a nested type, is written in: the owner of the scope it is
+/// declared in, else the declaration of its container's qualified name in its file whose lines
+/// hold it. `None` when neither says.
+pub(crate) fn container_of(
+    symbols: &SymbolIndex,
+    scopes: Option<&crate::index::ScopeIndex>,
+    symbol: &Symbol,
+) -> Option<SymbolId> {
+    let (qualified, _) = symbol.qualified_name.rsplit_once("::")?;
+    let declared_in = scopes
+        .zip(symbol.scope_id.as_ref())
+        .and_then(|(scopes, scope)| scopes.get(scope))
+        .and_then(|scope| scope.owner_symbol_id.as_ref())
+        .filter(|owner| {
+            symbols
+                .get(owner)
+                .is_some_and(|owner| owner.qualified_name == qualified)
+        });
+    if let Some(owner) = declared_in {
+        return Some(owner.clone());
+    }
+    let lines = symbol.range.as_ref()?;
+    csharp_types_at(symbols, qualified)
+        .into_iter()
+        .filter_map(|id| symbols.get(&id))
+        .filter(|candidate| candidate.file_id == symbol.file_id)
+        .filter_map(|candidate| {
+            let range = candidate.range.as_ref()?;
+            (range.start <= lines.start && lines.end <= range.end)
+                .then(|| (range.end - range.start, candidate.id.clone()))
+        })
+        .min()
+        .map(|(_, id)| id)
 }
 
 /// The [`BaseChain`] of `type_id`, with each of its parts. A class's base class is its first base
 /// list entry when that names a class: C# requires the base class first. An entry no repository
 /// type answers to may be a class, unless it names a base library interface.
+///
+/// The chain follows each base as the symbol the base list was bound to and the parts of that
+/// one type ([`parts_of`]), never every type of its qualified name (#681).
 pub(crate) fn base_chain(
     repository: &SemanticRepository,
     symbols: &SymbolIndex,
@@ -262,22 +338,32 @@ pub(crate) fn base_chain(
     let mut chain = BaseChain {
         depths: Vec::new(),
         open: false,
+        open_at: None,
     };
-    let Some(start) = symbols.get(type_id) else {
+    if symbols.get(type_id).is_none() {
         return chain;
+    }
+    let open_at = |chain: &mut BaseChain, depth: usize| {
+        chain.open = true;
+        chain.open_at = Some(chain.open_at.map_or(depth, |known| known.min(depth)));
     };
-    let mut seen = BTreeSet::from([start.qualified_name.clone()]);
-    let mut frontier = vec![start.qualified_name.clone()];
+    let start = parts_of(repository, symbols, type_id);
+    let mut seen = start.iter().cloned().collect::<BTreeSet<_>>();
+    let mut frontier = vec![start];
     while !frontier.is_empty() && chain.depths.len() < 64 {
-        let mut next = Vec::new();
-        for qualified in &frontier {
-            for part_id in csharp_types_at(symbols, qualified) {
-                let Some(part) = symbols.get(&part_id) else {
+        // Where the bases of this frontier go, and where the frontier itself is (the type
+        // itself before the first depth).
+        let below = chain.depths.len();
+        let here = below.saturating_sub(1);
+        let mut next = Vec::<Vec<SymbolId>>::new();
+        for current in &frontier {
+            for part_id in current {
+                let Some(part) = symbols.get(part_id) else {
                     continue;
                 };
                 // A base read by pattern only has members and bases nobody read.
-                if part.provenance == EvidenceSourceType::Heuristic && part_id != *type_id {
-                    chain.open = true;
+                if part.provenance == EvidenceSourceType::Heuristic && part_id != type_id {
+                    open_at(&mut chain, here);
                 }
                 let part_shape = shape(part);
                 if part_shape == Shape::Struct {
@@ -285,7 +371,7 @@ pub(crate) fn base_chain(
                 }
                 for edge in inheritance
                     .edges_by_child
-                    .get(&part_id)
+                    .get(part_id)
                     .into_iter()
                     .flatten()
                 {
@@ -293,20 +379,23 @@ pub(crate) fn base_chain(
                         continue;
                     }
                     let target = match &edge.parent_id {
-                        Some(parent) => symbols
-                            .get(parent)
-                            .map(|symbol| symbol.qualified_name.clone()),
+                        Some(parent) => symbols.get(parent).map(|symbol| symbol.id.clone()),
                         None => settled_base(repository, symbols, part, &edge.parent_name),
                     };
-                    let Some(target) = target.filter(|target| target != qualified) else {
+                    let target = target
+                        .map(|target| parts_of(repository, symbols, &target))
+                        .filter(|target| {
+                            !target.is_empty() && !target.iter().any(|id| current.contains(id))
+                        });
+                    let Some(target) = target else {
                         if !(part_shape == Shape::Class
                             && names_base_library_interface(&edge.parent_name))
                         {
-                            chain.open = true;
+                            open_at(&mut chain, below);
                         }
                         continue;
                     };
-                    let target_is_interface = csharp_types_at(symbols, &target).iter().any(|id| {
+                    let target_is_interface = target.iter().any(|id| {
                         symbols
                             .get(id)
                             .is_some_and(|symbol| symbol.kind == SymbolKind::Interface)
@@ -315,97 +404,117 @@ pub(crate) fn base_chain(
                     if part_shape == Shape::Class && target_is_interface {
                         continue;
                     }
-                    if seen.insert(target.clone()) {
+                    if !target.iter().any(|id| seen.contains(id)) {
+                        seen.extend(target.iter().cloned());
                         next.push(target);
                     }
                 }
             }
         }
         if !next.is_empty() {
-            chain.depths.push(
-                next.iter()
-                    .flat_map(|qualified| csharp_types_at(symbols, qualified))
-                    .collect(),
-            );
+            chain.depths.push(next.iter().flatten().cloned().collect());
         }
         frontier = next;
     }
     chain
 }
 
-/// The qualified name of the one type a base list entry the index left unbound names: the parts
-/// of a partial type, which share a qualified name. `None` when it names no repository type, or
-/// several.
+/// The one type a base list entry the index left unbound names, as one of its parts. `None`
+/// when it names no repository type, several, or one the lookup cannot settle.
 fn settled_base(
     repository: &SemanticRepository,
     symbols: &SymbolIndex,
     child: &Symbol,
     written: &str,
-) -> Option<String> {
+) -> Option<SymbolId> {
     let container = child
         .qualified_name
         .rsplit_once("::")
         .map(|(container, _)| container)
         .unwrap_or_default();
-    let found = crate::context::csharp_types_named(
+    let answer = crate::context::csharp_types_named(
         repository,
         symbols,
         None,
+        None,
         &child.file_id,
+        child.scope_id.as_ref(),
         container,
         written,
-    )
-    .into_iter()
-    .map(|(id, _)| id)
-    .filter(|id| id != &child.id)
-    .collect::<Vec<_>>();
-    let qualified = symbols.get(found.first()?)?.qualified_name.clone();
-    let all = csharp_types_at(symbols, &qualified);
-    (found.iter().all(|id| all.contains(id)) && one_type(symbols, &all)).then_some(qualified)
+    );
+    // A base the lookup cannot settle is none the chain can read through (#681).
+    if answer.doubt.is_some() {
+        return None;
+    }
+    let found = answer
+        .targets
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| id != &child.id)
+        .collect::<Vec<_>>();
+    let first = found.first()?;
+    let parts = parts_of(repository, symbols, first);
+    (found.iter().all(|id| parts.contains(id)) && one_type(symbols, &parts)).then(|| first.clone())
 }
 
 /// What a type's bases contribute to looking `name` up as a type inside it.
 pub(crate) enum InheritedTypes {
-    /// The nested types of the name the nearest base that has one declares.
-    Found(Vec<SymbolId>),
+    /// The nested types of the name the nearest base that has one declares, and whether a base
+    /// the chain cannot read may declare one nearer, or the index could not tell which
+    /// declaration holds one of them.
+    Found(Vec<SymbolId>, bool),
     /// No repository base has one, and a base outside the repository may.
     Open,
     /// No base has one.
     Absent,
 }
 
-/// The nested types called `name` the type `owner` (a qualified name) inherits: C# reads them
+/// The nested types called `name` the type `owner` (one of its parts) inherits: C# reads them
 /// right after the type's own nested types, before anything around the type (C# spec,
 /// "Namespace and type names"). A `private` nested type of a base is not inherited.
+///
+/// The chain is walked by symbol from `owner`, and a nested type counts only when it is
+/// declared in a part of a base the chain reached (#681): `Base<T>` inherits nothing `Base`
+/// declares, nor one project's `Acme.Core.Base` what another project's does.
 pub(crate) fn inherited_nested_types(
     repository: &SemanticRepository,
     symbols: &SymbolIndex,
+    scopes: Option<&crate::index::ScopeIndex>,
     inheritance: &InheritanceIndex,
-    owner: &str,
+    owner: &SymbolId,
     name: &str,
 ) -> InheritedTypes {
-    let owners = csharp_types_at(symbols, owner);
-    let Some(first) = owners.first() else {
-        return InheritedTypes::Absent;
-    };
-    let chain = base_chain(repository, symbols, inheritance, first);
-    for depth in &chain.depths {
+    let chain = base_chain(repository, symbols, inheritance, owner);
+    for (depth_index, depth) in chain.depths.iter().enumerate() {
+        let parts = depth.iter().collect::<BTreeSet<_>>();
         let bases = depth
             .iter()
             .filter_map(|id| symbols.get(id))
             .map(|symbol| symbol.qualified_name.clone())
             .collect::<BTreeSet<_>>();
+        let mut unplaced = false;
         let found = bases
             .iter()
             .flat_map(|base| csharp_types_at(symbols, &format!("{base}::{name}")))
             .filter(|id| {
-                symbols
-                    .get(id)
-                    .is_some_and(|symbol| symbol.visibility != Visibility::Private)
+                let Some(symbol) = symbols.get(id) else {
+                    return false;
+                };
+                if symbol.visibility == Visibility::Private {
+                    return false;
+                }
+                match container_of(symbols, scopes, symbol) {
+                    Some(container) => parts.contains(&container),
+                    None => {
+                        unplaced = true;
+                        true
+                    }
+                }
             })
             .collect::<Vec<_>>();
         if !found.is_empty() {
-            return InheritedTypes::Found(found);
+            let doubted = unplaced || chain.open_at.is_some_and(|open| open <= depth_index);
+            return InheritedTypes::Found(found, doubted);
         }
     }
     if chain.open {
@@ -742,21 +851,33 @@ impl Reading<'_> {
         {
             return false;
         }
+        // `None` where the lookup cannot settle what the name is (#681).
         let reached = |symbol: &Symbol| {
-            crate::context::csharp_types_named(
+            let answer = crate::context::csharp_types_named(
                 self.repository,
                 self.symbols,
+                None,
                 Some(self.inheritance),
                 &symbol.file_id,
+                None,
                 container(&symbol.qualified_name),
                 written,
+            );
+            if answer.doubt.is_some() {
+                return None;
+            }
+            Some(
+                answer
+                    .targets
+                    .into_iter()
+                    .filter_map(|(id, _)| self.symbols.get(&id))
+                    .map(|symbol| symbol.qualified_name.clone())
+                    .collect::<BTreeSet<_>>(),
             )
-            .into_iter()
-            .filter_map(|(id, _)| self.symbols.get(&id))
-            .map(|symbol| symbol.qualified_name.clone())
-            .collect::<BTreeSet<_>>()
         };
-        let (left, right) = (reached(hider), reached(method));
+        let (Some(left), Some(right)) = (reached(hider), reached(method)) else {
+            return false;
+        };
         if !left.is_empty() || !right.is_empty() {
             return left == right && left.len() == 1;
         }

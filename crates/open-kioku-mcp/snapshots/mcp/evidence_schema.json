@@ -5,11 +5,11 @@
     "analysis_semantics_status": {
       "affected_components": [],
       "affected_languages": [],
-      "current_fingerprint": "6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589",
+      "current_fingerprint": "8adeb8150900e6095951ba4ecda1ffae94ec6d5bb4d6f403138b1f2057a4cab3",
       "reasons": [],
       "recommended_action": "none",
       "status": "compatible",
-      "stored_fingerprint": "6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589"
+      "stored_fingerprint": "8adeb8150900e6095951ba4ecda1ffae94ec6d5bb4d6f403138b1f2057a4cab3"
     },
     "caveats": [
       "schema availability reflects the current persisted index manifest"
