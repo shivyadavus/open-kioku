@@ -5216,6 +5216,436 @@
         "module_or_package_binding"
       ],
       "notes": "Frozen RI3 relationship conformance case. Authoritative expectation is allowed only for cohorts declared production-authoritative; unsupported cohorts must fail closed."
+    },
+    {
+      "id": "ci-csharp-uses-type-01-csharp_qualified_type_outside_repository",
+      "fixture_id": "ci/ri3/csharp/uses-type/csharp_qualified_type_outside_repository",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "USES_TYPE",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Jobs::Worker::Run",
+        "identity": "symbol:csharp:uses-type:csharp_qualified_type_outside_repository:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_qualified_type_outside_repository",
+      "notes": "Regression case: `Vendor.Logging.ILogger` names a type outside the repository: the qualifier leads there, so the `ILogger` of the namespace the file opens is not the type the parameter is declared with."
+    },
+    {
+      "id": "ci-csharp-calls-01-csharp_qualified_type_outside_repository",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_qualified_type_outside_repository",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Jobs::Worker::Run",
+        "identity": "symbol:csharp:calls:csharp_qualified_type_outside_repository:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_qualified_type_outside_repository",
+      "notes": "Regression case: A call through a parameter declared `Vendor.Logging.ILogger` reaches no repository `ILogger.Log`: its type is outside the repository."
+    },
+    {
+      "id": "ci-csharp-uses-type-02-csharp_qualified_type_through_enclosing_namespace",
+      "fixture_id": "ci/ri3/csharp/uses-type/csharp_qualified_type_through_enclosing_namespace",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "USES_TYPE",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Jobs::Worker::Run",
+        "identity": "symbol:csharp:uses-type:csharp_qualified_type_through_enclosing_namespace:source"
+      },
+      "expected_outcome": "must_emit",
+      "scenario": "csharp_qualified_type_through_enclosing_namespace",
+      "expected_target": {
+        "kind": "symbol",
+        "selector": "Acme::Diagnostics::ILogger",
+        "identity": "symbol:csharp:uses-type:csharp_qualified_type_through_enclosing_namespace:target"
+      },
+      "notes": "Regression case: `Diagnostics.ILogger` written in `Acme.Jobs` names `Acme.Diagnostics.ILogger`: the qualifier is found in the enclosing namespace `Acme`."
+    },
+    {
+      "id": "ci-csharp-uses-type-03-csharp_nested_type_of_base_type",
+      "fixture_id": "ci/ri3/csharp/uses-type/csharp_nested_type_of_base_type",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "USES_TYPE",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Ledger::Run",
+        "identity": "symbol:csharp:uses-type:csharp_nested_type_of_base_type:source"
+      },
+      "expected_outcome": "must_emit",
+      "scenario": "csharp_nested_type_of_base_type",
+      "expected_target": {
+        "kind": "symbol",
+        "selector": "Acme::Book::Entry",
+        "identity": "symbol:csharp:uses-type:csharp_nested_type_of_base_type:target"
+      },
+      "notes": "Regression case: `Entry` inside `Ledger : Book` is the nested type `Ledger` inherits from `Book`, which C# reads before the namespace's `Entry`."
+    },
+    {
+      "id": "ci-csharp-calls-02-csharp_untyped_local_hides_field",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_untyped_local_hides_field",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Desk::Loop",
+        "identity": "symbol:csharp:calls:csharp_untyped_local_hides_field:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_untyped_local_hides_field",
+      "notes": "Regression case: The `foreach` variable `item` hides the field `item`; a call through it is no call through the field's type."
+    },
+    {
+      "id": "ci-csharp-extends-01-csharp_class_named_like_interface",
+      "fixture_id": "ci/ri3/csharp/extends/csharp_class_named_like_interface",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "EXTENDS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Reader",
+        "identity": "symbol:csharp:extends:csharp_class_named_like_interface:source"
+      },
+      "expected_outcome": "must_emit",
+      "scenario": "csharp_class_named_like_interface",
+      "expected_target": {
+        "kind": "symbol",
+        "selector": "Acme::IOBuffer",
+        "identity": "symbol:csharp:extends:csharp_class_named_like_interface:target"
+      },
+      "notes": "Regression case: `Reader : IOBuffer` extends the class `IOBuffer`, whatever its name's spelling suggests."
+    },
+    {
+      "id": "ci-csharp-implements-01-csharp_class_named_like_interface",
+      "fixture_id": "ci/ri3/csharp/implements/csharp_class_named_like_interface",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "IMPLEMENTS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Reader",
+        "identity": "symbol:csharp:implements:csharp_class_named_like_interface:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_class_named_like_interface",
+      "notes": "Regression case: `IOBuffer` is a class: `Reader` implements nothing."
+    },
+    {
+      "id": "ci-csharp-implements-02-csharp_interface_named_like_class",
+      "fixture_id": "ci/ri3/csharp/implements/csharp_interface_named_like_class",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "IMPLEMENTS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Book",
+        "identity": "symbol:csharp:implements:csharp_interface_named_like_class:source"
+      },
+      "expected_outcome": "must_emit",
+      "scenario": "csharp_interface_named_like_class",
+      "expected_target": {
+        "kind": "symbol",
+        "selector": "Acme::Ledger",
+        "identity": "symbol:csharp:implements:csharp_interface_named_like_class:target"
+      },
+      "notes": "Regression case: `Book : Ledger` implements the interface `Ledger`, whatever its name's spelling suggests."
+    },
+    {
+      "id": "ci-csharp-extends-02-csharp_interface_named_like_class",
+      "fixture_id": "ci/ri3/csharp/extends/csharp_interface_named_like_class",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "EXTENDS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Book",
+        "identity": "symbol:csharp:extends:csharp_interface_named_like_class:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_interface_named_like_class",
+      "notes": "Regression case: `Ledger` is an interface: `Book` extends no class of the repository."
+    },
+    {
+      "id": "ci-csharp-calls-03-csharp_override_keeps_base_overload",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_override_keeps_base_overload",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Echo::Run",
+        "identity": "symbol:csharp:calls:csharp_override_keeps_base_overload:source"
+      },
+      "expected_outcome": "ambiguous_no_authoritative_edge",
+      "scenario": "csharp_override_keeps_base_overload",
+      "notes": "Regression case: `override Write(char)` replaces only the base `Write(char)`; the base `Write(string)` stays beside it, and the call reads no argument to choose."
+    },
+    {
+      "id": "ci-csharp-calls-04-csharp_member_below_outside_base",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_member_below_outside_base",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Journal::Run",
+        "identity": "symbol:csharp:calls:csharp_member_below_outside_base:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_member_below_outside_base",
+      "notes": "Regression case: `Journal` derives from a class outside the repository, which may declare a `Write` overload resolution prefers."
+    },
+    {
+      "id": "ci-csharp-calls-05-csharp_nested_type_inherits_before_outer",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_nested_type_inherits_before_outer",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Form::Field::Check",
+        "identity": "symbol:csharp:calls:csharp_nested_type_inherits_before_outer:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_nested_type_inherits_before_outer",
+      "notes": "Regression case: `Validate()` in the nested `Field : Rules` binds the inherited `Rules.Validate`, never the outer `Form.Validate`; the inherited candidate is not authoritative."
+    },
+    {
+      "id": "ci-csharp-calls-06-csharp_nested_type_reaches_outer_static",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_nested_type_reaches_outer_static",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Form::Plain::Check",
+        "identity": "symbol:csharp:calls:csharp_nested_type_reaches_outer_static:source"
+      },
+      "expected_outcome": "must_emit",
+      "scenario": "csharp_nested_type_reaches_outer_static",
+      "expected_target": {
+        "kind": "symbol",
+        "selector": "Acme::Form::Validate",
+        "identity": "symbol:csharp:calls:csharp_nested_type_reaches_outer_static:target"
+      },
+      "notes": "Regression case: `Validate()` in the nested `Plain`, which inherits none, is the outer type's static `Validate`."
+    },
+    {
+      "id": "ci-csharp-calls-07-csharp_extension_block_overload",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_extension_block_overload",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Desk::Run",
+        "identity": "symbol:csharp:calls:csharp_extension_block_overload:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_extension_block_overload",
+      "notes": "Regression case: `store.Save(\"a\", 2)` binds the C# 14 extension block's `Save(string, int)`, which instance lookup never finds; the instance `IStore.Save(string)` is no proven target."
+    },
+    {
+      "id": "ci-csharp-uses-type-04-csharp_using_opens_no_child_namespace",
+      "fixture_id": "ci/ri3/csharp/uses-type/csharp_using_opens_no_child_namespace",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "USES_TYPE",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::App::User::F",
+        "identity": "symbol:csharp:uses-type:csharp_using_opens_no_child_namespace:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_using_opens_no_child_namespace",
+      "notes": "Regression case: after `using Acme.Deep;`, `Log.ISink` is no `Acme.Deep.Log.ISink`: a `using` opens the types of a namespace, not the namespaces inside it."
+    },
+    {
+      "id": "ci-csharp-calls-08-csharp_pattern_read_extension_using_static",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_pattern_read_extension_using_static",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Other::Caller::Run",
+        "identity": "symbol:csharp:calls:csharp_pattern_read_extension_using_static:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_pattern_read_extension_using_static",
+      "notes": "Regression case: `port.Send(\"a\", 2)` binds `Send(this IPort, string, int)`, which a file read by pattern only declares and a `using static` brings into scope; the instance `IPort.Send(string)` is no proven target."
+    },
+    {
+      "id": "ci-csharp-calls-09-csharp_pattern_read_extension_name_scoped",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_pattern_read_extension_name_scoped",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Other::Caller::Run",
+        "identity": "symbol:csharp:calls:csharp_pattern_read_extension_name_scoped:source"
+      },
+      "expected_outcome": "must_emit",
+      "scenario": "csharp_pattern_read_extension_name_scoped",
+      "expected_target": {
+        "kind": "symbol",
+        "selector": "Other::IPort::Ping",
+        "identity": "symbol:csharp:calls:csharp_pattern_read_extension_name_scoped:target"
+      },
+      "notes": "Control case: the file read by pattern only never writes `Ping` where a method declaration writes its name, so `port.Ping(\"a\")` stays proven to `IPort.Ping`."
+    },
+    {
+      "id": "ci-csharp-calls-10-csharp_generic_arity_not_hidden",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_generic_arity_not_hidden",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Caller::Run",
+        "identity": "symbol:csharp:calls:csharp_generic_arity_not_hidden:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_generic_arity_not_hidden",
+      "notes": "Regression case: a derived `Get(string)` hides no base `Get<T>(string)`, whose number of type parameters differs; `d.Get<int>(\"k\")` binds the base method."
+    },
+    {
+      "id": "ci-csharp-calls-11-csharp_extension_tuple_return",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_extension_tuple_return",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Caller::Run",
+        "identity": "symbol:csharp:calls:csharp_extension_tuple_return:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_extension_tuple_return",
+      "notes": "Regression case: `(int A, int B) Ping(this IPort port, ..)` is an extension method, so `port.Ping(\"a\", 2)` may bind it; the instance `IPort.Ping(string)` is no proven target."
+    },
+    {
+      "id": "ci-csharp-calls-12-csharp_extension_ref_this",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_extension_ref_this",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Caller::Run",
+        "identity": "symbol:csharp:calls:csharp_extension_ref_this:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_extension_ref_this",
+      "notes": "Regression case: `Bump(ref this Counter counter, int n)` is an extension method, so `counter.Bump(2)` binds it, not the instance `Bump(string)`."
+    },
+    {
+      "id": "ci-csharp-calls-13-csharp_same_text_other_parameter_type",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_same_text_other_parameter_type",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "R::Caller::Run",
+        "identity": "symbol:csharp:calls:csharp_same_text_other_parameter_type:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_same_text_other_parameter_type",
+      "notes": "Regression case: `Entry` in `R.Derived.Take(Entry)` and in `L.Base.Take(Entry)` are two types, so the derived method hides nothing and the call is not proven to it."
+    },
+    {
+      "id": "ci-csharp-calls-14-csharp_struct_parameterless_constructor",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_struct_parameterless_constructor",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Maker::Run",
+        "identity": "symbol:csharp:calls:csharp_struct_parameterless_constructor:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_struct_parameterless_constructor",
+      "notes": "Regression case: `new Point()` binds the parameterless constructor every struct has, not the declared `Point(int)`."
+    },
+    {
+      "id": "ci-csharp-calls-15-csharp_primary_constructor",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_primary_constructor",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Maker::Run",
+        "identity": "symbol:csharp:calls:csharp_primary_constructor:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_primary_constructor",
+      "notes": "Regression case: `new Service(1)` binds the primary constructor `Service(int size)` written in the header, not the declared `Service(string)`."
+    },
+    {
+      "id": "ci-csharp-uses-type-05-csharp_type_parameter_named_like_type",
+      "fixture_id": "ci/ri3/csharp/uses-type/csharp_type_parameter_named_like_type",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "USES_TYPE",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "Acme::Box::Run",
+        "identity": "symbol:csharp:uses-type:csharp_type_parameter_named_like_type:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_type_parameter_named_like_type",
+      "notes": "Regression case: `Entry` inside `Box<Entry>` is the type parameter, which comes before the namespace type `Entry`."
+    },
+    {
+      "id": "ci-csharp-calls-16-csharp_syntax_error_hides_overload",
+      "fixture_id": "ci/ri3/csharp/calls/csharp_syntax_error_hides_overload",
+      "split": "development",
+      "language": "c_sharp",
+      "relationship": "CALLS",
+      "capability_state": "authoritative",
+      "source": {
+        "kind": "symbol",
+        "selector": "F1::Caller::Run",
+        "identity": "symbol:csharp:calls:csharp_syntax_error_hides_overload:source"
+      },
+      "expected_outcome": "must_not_emit",
+      "scenario": "csharp_syntax_error_hides_overload",
+      "notes": "Regression case: recovery from a syntax error reads a part of `Store` as one error node, losing its `Save(string, int)`; `store.Save(\"a\", 2)` is not proven to `Save(string)`."
     }
   ]
 }

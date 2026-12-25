@@ -74,7 +74,7 @@ fn live_relationship_run_metadata(
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var("GITHUB_SHA").ok());
     let semantics_fingerprint = open_kioku_core::AnalysisSemanticsState::current().fingerprint;
-    let adapter_versions = ["rust", "typescript", "javascript", "python", "java", "go"]
+    let adapter_versions = ["rust", "typescript", "javascript", "python", "java", "go", "csharp"]
         .into_iter()
         .map(|language| {
             (
@@ -538,6 +538,7 @@ fn malformed_live_fixture_file(language: RelationshipBenchLanguage) -> (PathBuf,
         RelationshipBenchLanguage::Python => (PathBuf::from("src/broken.py"), "def broken(:\n    pass\n"),
         RelationshipBenchLanguage::Java => (PathBuf::from("src/Broken.java"), "class Broken { void broken( { }"),
         RelationshipBenchLanguage::Go => (PathBuf::from("broken.go"), "package bench\nfunc Broken( {\n"),
+        RelationshipBenchLanguage::CSharp => (PathBuf::from("src/Broken.cs"), "class Broken { void Broken( { }"),
     }
 }
 
@@ -546,6 +547,11 @@ fn live_fixture_files(case: &RelationshipBenchCase) -> anyhow::Result<Vec<(PathB
         || (case.capability_state != RelationshipBenchCapabilityState::Authoritative
             && matches!(case.scenario.as_str(), "metamorphic_a" | "metamorphic_b" | "unsupported_feature"));
     let adversarial = !positive_syntax;
+    if case.language == RelationshipBenchLanguage::CSharp {
+        if let Some(files) = csharp_relationship_fixture(&case.scenario) {
+            return Ok(files);
+        }
+    }
     let files = match &case.relationship {
         GraphEdgeType::Calls => live_call_fixture(case.language, adversarial, &case.scenario)?,
         GraphEdgeType::References => live_reference_fixture(case.language),
@@ -591,6 +597,7 @@ fn main_path(language: RelationshipBenchLanguage) -> &'static str {
         RelationshipBenchLanguage::Python => "src/main.py",
         RelationshipBenchLanguage::Java => "src/Bench.java",
         RelationshipBenchLanguage::Go => "main.go",
+        RelationshipBenchLanguage::CSharp => "src/Bench.cs",
     }
 }
 
@@ -3647,6 +3654,9 @@ fn positive_call_source(language: RelationshipBenchLanguage) -> String {
         RelationshipBenchLanguage::Go => {
             "package bench\nfunc TargetFn() {}\nfunc CallerFn() { TargetFn() }\n".into()
         }
+        RelationshipBenchLanguage::CSharp => {
+            "class Bench\n{\n    static void TargetFn() { }\n    static void CallerFn() { TargetFn(); }\n}\n".into()
+        }
     }
 }
 
@@ -3679,6 +3689,7 @@ fn missing_call_source(language: RelationshipBenchLanguage) -> String {
         RelationshipBenchLanguage::Python => "def caller_fn():\n    missing_target()\n".into(),
         RelationshipBenchLanguage::Java => "class Bench { void callerFn() {} }\n".into(),
         RelationshipBenchLanguage::Go => "package bench\nfunc CallerFn() {}\n".into(),
+        RelationshipBenchLanguage::CSharp => "class Bench { void CallerFn() { MissingTarget(); } }\n".into(),
     }
 }
 
@@ -3694,6 +3705,7 @@ fn reference_source(language: RelationshipBenchLanguage) -> String {
         RelationshipBenchLanguage::Python => "def target_fn(): pass\ndef caller_fn(): pass\n".into(),
         RelationshipBenchLanguage::Java => "class Bench { static void targetFn() {} static void callerFn() {} }\n".into(),
         RelationshipBenchLanguage::Go => "package bench\nfunc TargetFn() {}\nfunc CallerFn() {}\n".into(),
+        RelationshipBenchLanguage::CSharp => "class Bench { static void TargetFn() { } static void CallerFn() { } }\n".into(),
     }
 }
 
@@ -3709,6 +3721,7 @@ fn live_type_fixture(
             RelationshipBenchLanguage::Python => "class TargetType: pass\ndef caller_fn(value: TargetType): pass\n".into(),
             RelationshipBenchLanguage::Java => "class TargetType {}\nclass Bench { void callerFn(TargetType value) {} }\n".into(),
             RelationshipBenchLanguage::Go => "package bench\ntype TargetType struct{}\nfunc CallerFn(value TargetType) {}\n".into(),
+            RelationshipBenchLanguage::CSharp => "class TargetType { }\nclass Bench { void CallerFn(TargetType value) { } }\n".into(),
         }
     } else {
         match language {
@@ -3718,6 +3731,7 @@ fn live_type_fixture(
             RelationshipBenchLanguage::Python => "def caller_fn(value): pass\n".into(),
             RelationshipBenchLanguage::Java => "class Bench { void callerFn(Object value) {} }\n".into(),
             RelationshipBenchLanguage::Go => "package bench\nfunc CallerFn(value interface{}) {}\n".into(),
+            RelationshipBenchLanguage::CSharp => "class Bench { void CallerFn(object value) { } }\n".into(),
         }
     };
     vec![(PathBuf::from(main_path(language)), content)]
@@ -3735,6 +3749,7 @@ fn live_implements_fixture(
             RelationshipBenchLanguage::Python => "class SourceType: pass\n".into(),
             RelationshipBenchLanguage::Java => "interface TargetType {}\nclass SourceType implements TargetType {}\n".into(),
             RelationshipBenchLanguage::Go => "package bench\ntype TargetType interface{ Target() }\ntype SourceType struct{}\nfunc (SourceType) Target() {}\n".into(),
+            RelationshipBenchLanguage::CSharp => "interface TargetType { }\nclass SourceType : TargetType { }\n".into(),
         }
     } else {
         source_type_only(language)
@@ -3754,6 +3769,7 @@ fn live_extends_fixture(
             RelationshipBenchLanguage::Python => "class TargetType: pass\nclass SourceType(TargetType): pass\n".into(),
             RelationshipBenchLanguage::Java => "class TargetType {}\nclass SourceType extends TargetType {}\n".into(),
             RelationshipBenchLanguage::Go => "package bench\ntype TargetType struct{}\ntype SourceType struct{}\n".into(),
+            RelationshipBenchLanguage::CSharp => "class TargetType { }\nclass SourceType : TargetType { }\n".into(),
         }
     } else {
         source_type_only(language)
@@ -3769,6 +3785,7 @@ fn source_type_only(language: RelationshipBenchLanguage) -> String {
         RelationshipBenchLanguage::Python => "class SourceType: pass\n".into(),
         RelationshipBenchLanguage::Java => "class SourceType {}\n".into(),
         RelationshipBenchLanguage::Go => "package bench\ntype SourceType struct{}\n".into(),
+        RelationshipBenchLanguage::CSharp => "class SourceType { }\n".into(),
     }
 }
 
@@ -4048,6 +4065,148 @@ fn rust_import_edge_fixture(scenario: &str) -> Option<Vec<(PathBuf, String)>> {
     )
 }
 
+/// C# fixtures for the declarations C# itself binds a name to, each named by the scenario of the
+/// cases that read it. The identifiers are invented.
+fn csharp_relationship_fixture(scenario: &str) -> Option<Vec<(PathBuf, String)>> {
+    const DIAGNOSTICS: &str = "namespace Acme.Diagnostics\n{\n    public interface ILogger\n    {\n        void Log(string message);\n    }\n}\n";
+    const FORM: &str = "namespace Acme;\n\npublic class Rules\n{\n    public bool Validate() => true;\n}\n\npublic class Form\n{\n    public static bool Validate() => false;\n\n    public class Field : Rules\n    {\n        public bool Check() => Validate();\n    }\n\n    public class Plain\n    {\n        public bool Check() => Validate();\n    }\n}\n";
+    const BASES: &str = "namespace Acme;\n\npublic class IOBuffer { }\n\npublic interface Ledger { }\n\npublic class Reader : IOBuffer { }\n\npublic class Book : Ledger { }\n";
+    let files: Vec<(&str, &str)> = match scenario {
+        // `Vendor.Logging.ILogger` is no `ILogger` of a namespace the file opens.
+        "csharp_qualified_type_outside_repository" => vec![
+            ("src/Diagnostics.cs", DIAGNOSTICS),
+            (
+                "src/Worker.cs",
+                "using Acme.Diagnostics;\n\nnamespace Acme.Jobs;\n\npublic class Worker\n{\n    public void Run(Vendor.Logging.ILogger other) { other.Log(\"a\"); }\n}\n",
+            ),
+        ],
+        // `Diagnostics` is found in the enclosing namespace `Acme`.
+        "csharp_qualified_type_through_enclosing_namespace" => vec![
+            ("src/Diagnostics.cs", DIAGNOSTICS),
+            (
+                "src/Worker.cs",
+                "namespace Acme.Jobs;\n\npublic class Worker\n{\n    public void Run(Diagnostics.ILogger near) { }\n}\n",
+            ),
+        ],
+        // `Entry` inside `Ledger` is the nested type `Ledger` inherits from `Book`.
+        "csharp_nested_type_of_base_type" => vec![(
+            "src/Book.cs",
+            "namespace Acme;\n\npublic class Entry { }\n\npublic class Book\n{\n    public class Entry { }\n}\n\npublic class Ledger : Book\n{\n    public void Run(Entry entry) { }\n}\n",
+        )],
+        // The `foreach` variable `item`, whose type is not read, hides the field `item`.
+        "csharp_untyped_local_hides_field" => vec![(
+            "src/Desk.cs",
+            "using System.Collections.Generic;\n\nnamespace Acme;\n\npublic class Store\n{\n    public void Save() { }\n}\n\npublic class Draft\n{\n    public void Save() { }\n}\n\npublic class Desk\n{\n    private Store item = new Store();\n\n    public void Loop(List<Draft> drafts)\n    {\n        foreach (var item in drafts) { item.Save(); }\n    }\n}\n",
+        )],
+        // A class named like an interface is extended; an interface named like a class is
+        // implemented.
+        "csharp_class_named_like_interface" | "csharp_interface_named_like_class" => {
+            vec![("src/Types.cs", BASES)]
+        }
+        // An override of `Write(char)` leaves the base's `Write(string)` beside it.
+        "csharp_override_keeps_base_overload" => vec![(
+            "src/Sinks.cs",
+            "namespace Acme;\n\npublic class Sink\n{\n    public virtual void Write(char c) { }\n    public virtual void Write(string s) { }\n}\n\npublic class Echo : Sink\n{\n    public override void Write(char c) { }\n    public void Run() { Write(\"abc\"); }\n}\n",
+        )],
+        // A base class outside the repository may declare a `Write` C# prefers.
+        "csharp_member_below_outside_base" => vec![(
+            "src/Journal.cs",
+            "namespace Acme;\n\npublic class Journal : Vendor.IO.Writer\n{\n    public void Write(char value) { }\n    public void Run() => Write(\"abc\");\n}\n",
+        )],
+        // `store.Save("a", 2)` binds the extension block's `Save(string, int)`.
+        "csharp_extension_block_overload" => vec![(
+            "src/Store.cs",
+            "namespace Acme;\n\npublic interface IStore\n{\n    void Save(string key);\n}\n\npublic static class StoreExtensions\n{\n    extension(IStore store)\n    {\n        public void Save(string key, int copies) { }\n    }\n}\n\npublic class Desk\n{\n    public void Run(IStore store) { store.Save(\"a\", 2); }\n}\n",
+        )],
+        // A nested type's bare call reaches what it inherits before the outer type's static.
+        "csharp_nested_type_inherits_before_outer" | "csharp_nested_type_reaches_outer_static" => {
+            vec![("src/Form.cs", FORM)]
+        }
+        // After `using Acme.Deep;`, `Log.ISink` is no `Acme.Deep.Log.ISink`: a namespace opens
+        // its types, not its namespaces.
+        "csharp_using_opens_no_child_namespace" => vec![
+            (
+                "src/Sinks.cs",
+                "namespace Acme.Deep.Log\n{\n    public interface ISink\n    {\n        void Emit();\n    }\n}\n",
+            ),
+            (
+                "src/App.cs",
+                "using Acme.Deep;\n\nnamespace Acme.App\n{\n    public class User\n    {\n        public void F(Log.ISink sink) { sink.Emit(); }\n    }\n}\n",
+            ),
+        ],
+        // A file read by pattern only declares `Send(this IPort, string, int)`, in scope through
+        // `using static`; it never writes `Ping` before `(`.
+        "csharp_pattern_read_extension_using_static" | "csharp_pattern_read_extension_name_scoped" => {
+            vec![
+                (
+                    "src/Port.cs",
+                    if scenario == "csharp_pattern_read_extension_using_static" {
+                        "using static Acme.Ext.PortExtensions;\n\nnamespace Other\n{\n    public interface IPort\n    {\n        void Send(string key);\n        void Ping(string key);\n    }\n\n    public class Caller\n    {\n        public void Run(IPort port) { port.Send(\"a\", 2); }\n    }\n}\n"
+                    } else {
+                        "using static Acme.Ext.PortExtensions;\n\nnamespace Other\n{\n    public interface IPort\n    {\n        void Send(string key);\n        void Ping(string key);\n    }\n\n    public class Caller\n    {\n        public void Run(IPort port) { port.Ping(\"a\"); }\n    }\n}\n"
+                    },
+                ),
+                (
+                    "src/PortExtensions.cs",
+                    "namespace Acme.Ext\n{\n    public static class PortExtensions\n    {\n        public static void Send(this Other.IPort port, string key, int copies)\n        {\n#if NET\n            if (copies > 0) {\n#else\n            if (copies < 0) {\n#endif\n            }\n        }\n    }\n}\n",
+                ),
+            ]
+        }
+        // A derived `Get(string)` hides no base `Get<T>(string)`.
+        "csharp_generic_arity_not_hidden" => vec![(
+            "src/Store.cs",
+            "namespace Acme;\n\npublic class Base\n{\n    public T Get<T>(string key) => default;\n}\n\npublic class Derived : Base\n{\n    public object Get(string key) => null;\n}\n\npublic class Caller\n{\n    public void Run(Derived d) { d.Get<int>(\"k\"); }\n}\n",
+        )],
+        // An extension method returning a tuple, or taking `ref this`, is an extension method.
+        "csharp_extension_tuple_return" | "csharp_extension_ref_this" => vec![(
+            "src/Port.cs",
+            if scenario == "csharp_extension_tuple_return" {
+                "namespace Acme;\n\npublic interface IPort\n{\n    void Ping(string key);\n}\n\npublic static class PortExtensions\n{\n    public static (int A, int B) Ping(this IPort port, string key, int copies) => (0, 0);\n}\n\npublic class Caller\n{\n    public void Run(IPort port) { port.Ping(\"a\", 2); }\n}\n"
+            } else {
+                "namespace Acme;\n\npublic struct Counter\n{\n    public void Bump(string label) { }\n}\n\npublic static class CounterExtensions\n{\n    public static void Bump(ref this Counter counter, int n) { }\n}\n\npublic class Caller\n{\n    public void Run(Counter counter) { counter.Bump(2); }\n}\n"
+            },
+        )],
+        // `Entry` in `L` and in `R` are two types: `R.Derived.Take(Entry)` hides no
+        // `L.Base.Take(Entry)`.
+        "csharp_same_text_other_parameter_type" => vec![(
+            "src/Types.cs",
+            "namespace L\n{\n    public class Entry { }\n\n    public class Base\n    {\n        public void Take(Entry e) { }\n    }\n}\n\nnamespace R\n{\n    public class Entry { }\n\n    public class Derived : L.Base\n    {\n        public void Take(Entry e) { }\n    }\n\n    public class Caller\n    {\n        public void Run(Derived d) { d.Take(null); }\n    }\n}\n",
+        )],
+        // `new Point()` binds a struct's parameterless constructor, `new Service(1)` a primary one.
+        "csharp_struct_parameterless_constructor" | "csharp_primary_constructor" => vec![(
+            "src/Make.cs",
+            if scenario == "csharp_struct_parameterless_constructor" {
+                "namespace Acme;\n\npublic struct Point\n{\n    public Point(int x) { }\n}\n\npublic class Maker\n{\n    public void Run() { var point = new Point(); }\n}\n"
+            } else {
+                "namespace Acme;\n\npublic class Service(int size)\n{\n    public Service(string name) : this(0) { }\n}\n\npublic class Maker\n{\n    public void Run() { var service = new Service(1); }\n}\n"
+            },
+        )],
+        // `Entry` inside `Box<Entry>` is the type parameter.
+        "csharp_type_parameter_named_like_type" => vec![(
+            "src/Box.cs",
+            "namespace Acme;\n\npublic class Entry { }\n\npublic class Box<Entry>\n{\n    public void Run(Entry e) { }\n}\n",
+        )],
+        // Recovery reads a part of `Store` as one error node, so its `Save(string, int)` is lost.
+        "csharp_syntax_error_hides_overload" => vec![
+            (
+                "src/Store.cs",
+                "namespace F1;\n\npublic partial class Store\n{\n    public void Save(string key) { }\n}\n\npublic class Caller\n{\n    public void Run(Store store) { store.Save(\"a\", 2); }\n}\n",
+            ),
+            (
+                "src/StoreSave.cs",
+                "namespace F1;\n\npublic delegate void Saved(Store store);\n\npublic partial class Store\n{\n    public void Save(string key, int copies) { }\n\n    internal static void Configure(Handler handler, Options options)\n    {\n#if NET\n        if (!Platform.IsBrowser()) {\n#endif\n        handler.UseCookies = false;\n        if (options.Credentials != null) handler.Credentials = options.Credentials;\n        if (options.Callback != null)\n            handler.Validate =\n                (request, cert) => options.Callback(request, cert);\n\n        if (options.Certificates != null) {\n            handler.Certificates.AddRange(options.Certificates);\n        }\n#if NET\n        }\n#endif\n        handler.AllowAutoRedirect = false;\n\n#if NET\n        if (!Platform.IsBrowser() && !Platform.IsMobile()) {\n#endif\n        if (handler.SupportsProxy) handler.Proxy = options.Proxy;\n#if NET\n        }\n#endif\n    }\n}\n",
+            ),
+        ],
+        _ => return None,
+    };
+    Some(
+        files
+            .into_iter()
+            .map(|(path, content)| (PathBuf::from(path), content.to_string()))
+            .collect(),
+    )
+}
+
 fn import_source(language: RelationshipBenchLanguage, _dependency: bool) -> String {
     match language {
         RelationshipBenchLanguage::Rust => "use std::fmt;\npub fn caller_fn() { let _ = fmt::Error; }\n".into(),
@@ -4056,6 +4215,7 @@ fn import_source(language: RelationshipBenchLanguage, _dependency: bool) -> Stri
         RelationshipBenchLanguage::Python => "import os\ndef caller_fn():\n    return os.name\n".into(),
         RelationshipBenchLanguage::Java => "import java.util.List;\nclass Bench { List<String> value; }\n".into(),
         RelationshipBenchLanguage::Go => "package bench\nimport \"fmt\"\nfunc CallerFn() { fmt.Println(\"ok\") }\n".into(),
+        RelationshipBenchLanguage::CSharp => "using System.IO;\nclass Bench { string CallerFn() => Path.GetTempPath(); }\n".into(),
     }
 }
 
@@ -4067,6 +4227,7 @@ fn no_import_source(language: RelationshipBenchLanguage) -> String {
         RelationshipBenchLanguage::Python => "def caller_fn(): pass\n".into(),
         RelationshipBenchLanguage::Java => "class Bench {}\n".into(),
         RelationshipBenchLanguage::Go => "package bench\nfunc CallerFn() {}\n".into(),
+        RelationshipBenchLanguage::CSharp => "class Bench { void CallerFn() { } }\n".into(),
     }
 }
 
@@ -4078,6 +4239,7 @@ fn unrelated_live_fixture_file(language: RelationshipBenchLanguage) -> (PathBuf,
         RelationshipBenchLanguage::Python => "src/unrelated.py",
         RelationshipBenchLanguage::Java => "src/Unrelated.java",
         RelationshipBenchLanguage::Go => "unrelated.go",
+        RelationshipBenchLanguage::CSharp => "src/Unrelated.cs",
     };
     let content = match language {
         RelationshipBenchLanguage::Rust => "pub fn unrelated_noise() {}\n",
@@ -4086,6 +4248,7 @@ fn unrelated_live_fixture_file(language: RelationshipBenchLanguage) -> (PathBuf,
         RelationshipBenchLanguage::Python => "def unrelated_noise(): pass\n",
         RelationshipBenchLanguage::Java => "class Unrelated {}\n",
         RelationshipBenchLanguage::Go => "package bench\nfunc UnrelatedNoise() {}\n",
+        RelationshipBenchLanguage::CSharp => "class Unrelated { }\n",
     };
     (PathBuf::from(path), content.into())
 }

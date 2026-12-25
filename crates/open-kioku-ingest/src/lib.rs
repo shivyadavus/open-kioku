@@ -678,9 +678,14 @@ impl Indexer {
         let mut rust_unit_structs = Vec::new();
         let mut rust_type_aliases = Vec::new();
         let mut rust_impl_blocks = Vec::new();
+        // What C# files read through syntax errors may declare unseen (#712).
+        let mut csharp_unread = Vec::new();
         for (file, outcome) in files.into_iter().zip(outcomes) {
             match outcome {
-                Ok((parsed_file, redacted)) => {
+                Ok((mut parsed_file, redacted)) => {
+                    if let Some(unread) = parsed_file.syntax.csharp_unread.take() {
+                        csharp_unread.push((file.id.clone(), unread));
+                    }
                     redacted_files += usize::from(redacted);
                     if parsed_file.syntax.syntax_errors {
                         let by_pattern = parsed_file.syntax.symbols.iter().any(|symbol| {
@@ -845,7 +850,8 @@ impl Indexer {
             }
         }
 
-        let symbol_index = open_kioku_resolution::SymbolIndex::build(symbols.clone());
+        let mut symbol_index = open_kioku_resolution::SymbolIndex::build(symbols.clone());
+        symbol_index.record_csharp_unread(csharp_unread);
         import_registry.resolve_symbols_skipping(&symbol_index, &file_map, &rust_file_ids);
 
         let mut scope_index = open_kioku_resolution::ScopeIndex::build(scopes.clone());

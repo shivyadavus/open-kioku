@@ -7,17 +7,29 @@
 //! recorded at low confidence with heuristic provenance.
 
 use open_kioku_core::{
-    Confidence, EvidenceSourceType, File, LineRange, Symbol, SymbolId, SymbolKind, Visibility,
+    csharp_name, Confidence, EvidenceSourceType, File, LineRange, Symbol, SymbolId, SymbolKind,
+    Visibility,
 };
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// A C# identifier as the source may spell it: any Unicode letter or `_` first, then letters,
+/// digits, combining marks, connectors and format characters, each of them possibly written as a
+/// Unicode escape, after an optional verbatim `@` (C# spec, "Identifiers"). [`csharp_name`]
+/// reads it as the compiler does.
+const IDENTIFIER: &str = r"@?(?:[\p{L}\p{Nl}_]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})(?:[\p{L}\p{Nl}\p{Mn}\p{Mc}\p{Nd}\p{Pc}\p{Cf}]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*";
+
+/// What a blanked directive line keeps: a mark that a name before it may be followed by its
+/// parameter list in the source (`void` / `#if NET` / `Flush` / `#else` / `FlushLegacy` /
+/// `#endif` / `(..)`).
+const DIRECTIVE: char = '\u{1}';
+
 fn declaration_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(
-            r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|file|static|sealed|abstract|partial|readonly|ref|unsafe|new)\s+)*(class|struct|interface|enum|record)(?:\s+(?:class|struct))?\s+@?([A-Za-z_][A-Za-z0-9_]*)",
-        )
+        Regex::new(&format!(
+            r"^\s*(?:\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|file|static|sealed|abstract|partial|readonly|ref|unsafe|new)\s+)*(class|struct|interface|enum|record)(?:\s+(?:class|struct))?\s+({IDENTIFIER})"
+        ))
         .expect("valid C# declaration pattern")
     })
 }
@@ -25,9 +37,20 @@ fn declaration_pattern() -> &'static Regex {
 fn namespace_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.\s]*?)\s*(;)?\s*(?:\{.*)?$")
-            .expect("valid C# namespace pattern")
+        Regex::new(&format!(
+            r"^\s*namespace\s+({IDENTIFIER}(?:\s*\.\s*{IDENTIFIER})*)\s*(;)?\s*(?:\{{.*)?$"
+        ))
+        .expect("valid C# namespace pattern")
     })
+}
+
+/// The levels of a namespace name as written: `Acme . @Ledger` is `Acme`, `Ledger`.
+fn namespace_levels(written: &str) -> Vec<String> {
+    written
+        .split('.')
+        .map(|level| csharp_name(&level.split_whitespace().collect::<String>()))
+        .filter(|level| !level.is_empty())
+        .collect()
 }
 
 /// What an open brace belongs to.
@@ -38,7 +61,16 @@ enum Frame {
 }
 
 pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
+    read(file, content).0
+}
+
+/// The types the pattern reader names, with the names of those whose place it may have
+/// misread: each type it read inside another type, and, where the braces of the branches it
+/// reads do not balance, every type.
+fn read(file: &File, content: &str) -> (Vec<Symbol>, Vec<String>) {
     let masked = mask_comments_and_literals(content);
+    let mut nested = Vec::new();
+    let mut balanced = true;
     let mut file_namespace: Vec<String> = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
     let mut symbols = Vec::new();
@@ -71,18 +103,14 @@ pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
             continue;
         }
         if let Some(captures) = namespace_pattern().captures(line) {
-            let levels = captures[1]
-                .split('.')
-                .map(|level| level.split_whitespace().collect::<String>())
-                .filter(|level| !level.is_empty())
-                .collect::<Vec<_>>();
+            let levels = namespace_levels(&captures[1]);
             if captures.get(2).is_some() {
                 file_namespace = levels;
             } else {
                 pending = Some(Frame::Namespace(levels));
             }
         } else if let Some(captures) = declaration_pattern().captures(line) {
-            let name = captures[2].to_string();
+            let name = csharp_name(&captures[2]);
             let kind = if &captures[1] == "interface" {
                 SymbolKind::Interface
             } else {
@@ -95,6 +123,9 @@ pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
                     Frame::Type(name) => levels.push(name.clone()),
                     Frame::Other => {}
                 }
+            }
+            if frames.iter().any(|frame| matches!(frame, Frame::Type(_))) {
+                nested.push(name.clone());
             }
             levels.push(name.clone());
             let qualified_name = levels.join("::");
@@ -117,7 +148,8 @@ pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
                 module_id: None,
                 parent_symbol_id: None,
                 scope_id: None,
-                signature: None,
+                // The header as written up to the name, so its modifiers (`static`) are known.
+                signature: Some(captures[0].trim().to_string()),
                 visibility: Visibility::Unknown,
                 alias_of: None,
             });
@@ -127,7 +159,7 @@ pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
             match byte {
                 b'{' => frames.push(pending.take().unwrap_or(Frame::Other)),
                 b'}' => {
-                    frames.pop();
+                    balanced &= frames.pop().is_some();
                 }
                 // `record Money(decimal Amount);` declares a type with no body.
                 b';' => pending = None,
@@ -135,7 +167,123 @@ pub(crate) fn symbols(file: &File, content: &str) -> Vec<Symbol> {
             }
         }
     }
-    symbols
+    balanced &= frames.is_empty();
+    let misread = if balanced {
+        nested
+    } else {
+        symbols.iter().map(|symbol| symbol.name.clone()).collect()
+    };
+    (symbols, misread)
+}
+
+/// What a file read by pattern only may declare that its symbols do not record (#712): its
+/// types are recorded, none of their members, and only the first branch of each `#if` group.
+///
+/// Every branch is read here, with comments and literals blanked. `methods` holds every name
+/// written directly before `(`, `<` or a directive line, in any Unicode letters and read as
+/// [`csharp_name`] reads it: every method declaration, a classic extension method
+/// and a C# 14 extension block's member included, writes its name there, before its parameter
+/// list or its type parameter list, after its return type, a modifier or an attribute. A name
+/// after `.` is a member access or an explicit interface member, which is no extension method,
+/// and one after `new`, `return`, `await`, `throw`, `in`, an operator, `(` or `,` is a call. A static class
+/// whose header stands only in a later branch, or that the pattern reader nested inside a type
+/// whose braces do not balance, is read here all the same.
+///
+/// `types` names each type whose place the pattern reader may have misread, so that no name
+/// is proven to the place it gave: one it read inside another type, and every one where the
+/// braces of the branches it reads do not balance.
+pub(crate) fn unread(file: &File, content: &str) -> open_kioku_core::CSharpUnread {
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    static THIS: OnceLock<Regex> = OnceLock::new();
+    static EXTENSION: OnceLock<Regex> = OnceLock::new();
+    static PARTIAL: OnceLock<Regex> = OnceLock::new();
+    static NAMESPACE: OnceLock<Regex> = OnceLock::new();
+    let name = NAME.get_or_init(|| Regex::new(IDENTIFIER).expect("valid name pattern"));
+    // `this` written before a parameter's type, wherever the parameter list starts and whatever
+    // its attributes hold (`([Tag(new[] { 1 })] this Entry e`, `(ref this Entry e`), a tuple
+    // type included with no space before it (`this(int, int) pair`); not `this.`, `this[` or
+    // `this)`. It also matches a `this(..)` call or initializer, which only widens the doubt.
+    let this = THIS.get_or_init(|| {
+        Regex::new(r"\bthis\b[\s\x01]*[\p{L}\p{Nl}_@(\\]").expect("valid extension pattern")
+    });
+    let extension = EXTENSION.get_or_init(|| {
+        Regex::new(r"\bextension[\s\x01]*[<(]").expect("valid extension block pattern")
+    });
+    let partial = PARTIAL.get_or_init(|| Regex::new(r"\bpartial\b").expect("valid pattern"));
+    let namespace = NAMESPACE.get_or_init(|| {
+        Regex::new(&format!(
+            r"\bnamespace\s+({IDENTIFIER}(?:\s*\.\s*{IDENTIFIER})*)\s*([;{{])"
+        ))
+        .expect("valid namespace pattern")
+    });
+    // Directives name symbols, not code: `#if NET8_0_OR_GREATER`. Each leaves a mark where it
+    // stood.
+    let code = mask_comments_and_literals(content)
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with('#') {
+                DIRECTIVE.to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let methods = name
+        .find_iter(&code)
+        .filter(|found| {
+            code[found.end()..]
+                .trim_start()
+                .starts_with(['(', '<', DIRECTIVE])
+                && !follows_a_call_token(code[..found.start()].trim_end())
+        })
+        .map(|found| csharp_name(found.as_str()))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut namespaces = Some(std::collections::BTreeSet::new());
+    for captures in namespace.captures_iter(&code) {
+        let declared = namespace_levels(&captures[1]).join("::");
+        match (&captures[2], namespaces.as_mut()) {
+            // A namespace block may sit beside a declaration in the global namespace or in
+            // another block, which the text does not settle.
+            ("{", _) => namespaces = None,
+            (_, Some(namespaces)) => {
+                namespaces.insert(declared);
+            }
+            _ => {}
+        }
+    }
+    let namespaces = namespaces.filter(|namespaces| !namespaces.is_empty());
+    let mut types = read(file, content).1;
+    types.sort();
+    types.dedup();
+    open_kioku_core::CSharpUnread {
+        methods: methods.into_iter().collect(),
+        types,
+        placed_types: Vec::new(),
+        by_pattern: true,
+        extensions: this.is_match(&code) || extension.is_match(&code),
+        partial: partial.is_match(&code),
+        namespaces: namespaces.map(|namespaces| namespaces.into_iter().collect()),
+    }
+}
+
+/// Whether code ending in `before` ends in a token no declaration's name follows (see
+/// [`unread`]): `.`, `new`, `return`, `await`, `throw`, `in`, an operator, `(` or `,`. A
+/// generic's `>` and a nullable's `?` end a return type, so they are not among them.
+fn follows_a_call_token(before: &str) -> bool {
+    const PUNCTUATION: &[&str] = &[
+        ".", "(", ",", "!", ":", "+", "-", "=", "=>", "&&", "||", "??",
+    ];
+    const WORDS: &[&str] = &["new", "return", "await", "throw", "in"];
+    PUNCTUATION.iter().any(|token| before.ends_with(token))
+        || WORDS.iter().any(|word| {
+            before.strip_suffix(word).is_some_and(|rest| {
+                !rest
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '@')
+            })
+        })
 }
 
 /// `content` with every comment, string, verbatim string, raw string and character literal
@@ -299,7 +447,7 @@ pub(crate) fn mask_comments_and_literals(content: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{mask_comments_and_literals, symbols};
+    use super::{mask_comments_and_literals, symbols, unread};
     use open_kioku_core::{Confidence, File, FileId, Language, RepositoryId, SymbolKind};
 
     fn file() -> File {
@@ -389,6 +537,22 @@ mod tests {
     }
 
     #[test]
+    fn a_types_header_is_kept_as_its_signature() {
+        // Resolution reads `static` from it: only a static class declares extension methods.
+        let found = symbols(
+            &file(),
+            "namespace Acme;\n[Tagged] public static partial class StoreExtensions\n{\n    void Broken() { if (x { }\n}\n",
+        );
+        assert_eq!(
+            found
+                .iter()
+                .map(|symbol| symbol.signature.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("[Tagged] public static partial class StoreExtensions")]
+        );
+    }
+
+    #[test]
     fn interpolation_holes_are_blanked_with_their_string() {
         let source = "var a = $\"{(x ? \"{\" : \"}\")} and {{literal}\"; var b = $$\"\"\"{{ new { Q = 1 } }}\"\"\"; var c = @$\"{y}\"\"\"; { }\n";
         let masked = mask_comments_and_literals(source);
@@ -405,5 +569,23 @@ mod tests {
         assert!(!masked.contains('{'), "{masked}");
         assert!(masked.contains("var e = 1;"));
         assert!(masked.contains("var b ="));
+    }
+
+    /// A file read by pattern only records each name it may declare as a method, in every
+    /// branch, and not a name only a call writes; a type it may have misplaced by the braces of
+    /// the branches it reads is recorded by name.
+    #[test]
+    fn a_file_read_by_pattern_records_what_it_may_declare() {
+        let source = "namespace Acme.Ext;\n\npublic static class StoreExtensions\n{\n#if NET\n    public static void Save(this IStore store, string key) { store.Flush(); }\n#else\n    public static Entry Load<T>(this IStore store) => new Entry(Make(1), Other.Call());\n#endif\n    static int Count(int n) { return Total(n) + Sum(n); }\n\n    public class Inner { }\n}\n";
+        let read = unread(&file(), source);
+        assert!(read.by_pattern);
+        assert!(read.extensions);
+        assert!(!read.partial);
+        assert_eq!(read.namespaces, Some(vec!["Acme::Ext".to_string()]));
+        assert_eq!(read.methods, ["Count", "Load", "Save"]);
+        assert_eq!(read.types, ["Inner"]);
+
+        let unbalanced = "namespace Acme\n{\n    public class Tray\n    {\n        void Post(int n)\n        {\n            if (n > 0)\n            {\n#if NET\n            }\n#endif\n#if !NET\n            }\n#endif\n        }\n    }\n}\n";
+        assert_eq!(unread(&file(), unbalanced).types, ["Tray"]);
     }
 }

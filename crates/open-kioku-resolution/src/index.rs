@@ -1,6 +1,7 @@
 use open_kioku_core::{
-    Binding, FileId, ModuleDeclarationSite, ModuleId, RustEnumVariants, RustImplBlock,
-    RustTypeAlias, Scope, ScopeId, ScopeKind, SourceRange, Symbol, SymbolId, SymbolKind,
+    Binding, CSharpUnread, FileId, ModuleDeclarationSite, ModuleId, RustEnumVariants,
+    RustImplBlock, RustTypeAlias, Scope, ScopeId, ScopeKind, SourceRange, Symbol, SymbolId,
+    SymbolKind,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -16,12 +17,58 @@ pub struct SymbolIndex {
     pub by_file_scope_name: HashMap<(FileId, ScopeId, String), SmallVec<[SymbolId; 2]>>,
     pub by_module: HashMap<ModuleId, Vec<SymbolId>>,
     pub by_parent: HashMap<SymbolId, Vec<SymbolId>>,
+    /// Every C# namespace the repository declares a part of, by qualified name with each of its
+    /// enclosing namespaces: `Acme` and `Acme::Ledger` for `namespace Acme.Ledger`.
+    pub csharp_namespaces: HashSet<String>,
+    /// What C# files read through syntax errors may declare that no symbol records (#712).
+    pub csharp_unread: CSharpUnreadIndex,
+}
+
+/// What the C# files read through syntax errors may declare that no symbol records (#712).
+#[derive(Debug, Clone, Default)]
+pub struct CSharpUnreadIndex {
+    /// Each name a method lost to a syntax error in a file tree-sitter read may have, with one
+    /// such file. Where it was lost is not known, so it may be an overload of any type's.
+    pub methods: HashMap<String, FileId>,
+    /// Each name a type lost, or misplaced, by a syntax error may have where the text does not
+    /// settle its place, with one such file.
+    pub types: HashMap<String, FileId>,
+    /// The lost types whose place the text settles, by simple name.
+    pub placed_types: HashMap<String, Vec<(open_kioku_core::CSharpLostType, FileId)>>,
+    /// The files read by pattern only, by file.
+    pub by_pattern: Vec<CSharpPatternFile>,
+}
+
+/// A C# file read by pattern only: its types are recorded, and none of their members.
+#[derive(Debug, Clone)]
+pub struct CSharpPatternFile {
+    pub file_id: FileId,
+    /// Every name the file writes directly before `(` or `<`, in every `#if` branch: a
+    /// superset of the names of the methods it declares.
+    pub methods: HashSet<String>,
+    /// Whether it may declare an extension method.
+    pub extensions: bool,
+    /// Whether it may hold a part of a partial type.
+    pub partial: bool,
+    /// The namespaces each of its declarations is in, by qualified name; `None` for any.
+    pub namespaces: Option<Vec<String>>,
 }
 
 impl SymbolIndex {
     pub fn build(symbols: Vec<Symbol>) -> Self {
         let mut index = Self::default();
         for sym in symbols {
+            if sym.language == open_kioku_core::Language::CSharp && sym.kind == SymbolKind::Package
+            {
+                let mut prefix = String::new();
+                for level in sym.qualified_name.split("::") {
+                    if !prefix.is_empty() {
+                        prefix.push_str("::");
+                    }
+                    prefix.push_str(level);
+                    index.csharp_namespaces.insert(prefix.clone());
+                }
+            }
             index
                 .by_name
                 .entry(sym.name.clone())
@@ -94,6 +141,55 @@ impl SymbolIndex {
             values.dedup();
         }
         index
+    }
+
+    /// Records what each C# file read through syntax errors may declare unseen.
+    pub fn record_csharp_unread(&mut self, files: Vec<(FileId, CSharpUnread)>) {
+        for (file_id, unread) in files {
+            for name in &unread.types {
+                self.csharp_unread
+                    .types
+                    .entry(name.clone())
+                    .or_insert_with(|| file_id.clone());
+            }
+            if unread.by_pattern {
+                self.csharp_unread.by_pattern.push(CSharpPatternFile {
+                    methods: unread.methods.into_iter().collect(),
+                    extensions: unread.extensions,
+                    partial: unread.partial,
+                    namespaces: unread.namespaces.map(|namespaces| {
+                        namespaces
+                            .iter()
+                            .map(|namespace| namespace.replace('.', "::"))
+                            .collect()
+                    }),
+                    file_id,
+                });
+                continue;
+            }
+            for name in unread.methods {
+                self.csharp_unread
+                    .methods
+                    .entry(name)
+                    .or_insert_with(|| file_id.clone());
+            }
+            for lost in unread.placed_types {
+                let name = lost
+                    .qualified_name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                self.csharp_unread
+                    .placed_types
+                    .entry(name)
+                    .or_default()
+                    .push((lost, file_id.clone()));
+            }
+        }
+        self.csharp_unread
+            .by_pattern
+            .sort_by(|left, right| left.file_id.0.cmp(&right.file_id.0));
     }
 
     pub fn get(&self, id: &SymbolId) -> Option<&Symbol> {

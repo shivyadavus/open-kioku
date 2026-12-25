@@ -11,7 +11,7 @@
 //! `using` directives (`using`) and base lists (`bases`). Each reduces a type to its simple
 //! name: resolution, which knows the namespaces in scope, decides what it refers to.
 
-use open_kioku_core::{LineRange, ScopeKind, SymbolKind, Visibility};
+use open_kioku_core::{csharp_name, LineRange, ScopeKind, SymbolKind, Visibility};
 use tree_sitter::Node;
 
 pub(crate) const FILE_SCOPED_NAMESPACE: &str = "file_scoped_namespace_declaration";
@@ -125,92 +125,11 @@ fn owner_is_a_symbol(node: Node<'_>, source: &[u8], recovered: bool) -> bool {
     }
 }
 
-/// C#'s reserved keywords, which no declaration can be named without an `@`.
-const RESERVED_KEYWORDS: &[&str] = &[
-    "abstract",
-    "as",
-    "base",
-    "bool",
-    "break",
-    "byte",
-    "case",
-    "catch",
-    "char",
-    "checked",
-    "class",
-    "const",
-    "continue",
-    "decimal",
-    "default",
-    "delegate",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "event",
-    "explicit",
-    "extern",
-    "false",
-    "finally",
-    "fixed",
-    "float",
-    "for",
-    "foreach",
-    "goto",
-    "if",
-    "implicit",
-    "in",
-    "int",
-    "interface",
-    "internal",
-    "is",
-    "lock",
-    "long",
-    "namespace",
-    "new",
-    "null",
-    "object",
-    "operator",
-    "out",
-    "override",
-    "params",
-    "private",
-    "protected",
-    "public",
-    "readonly",
-    "ref",
-    "return",
-    "sbyte",
-    "sealed",
-    "short",
-    "sizeof",
-    "stackalloc",
-    "static",
-    "string",
-    "struct",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "uint",
-    "ulong",
-    "unchecked",
-    "unsafe",
-    "ushort",
-    "using",
-    "virtual",
-    "void",
-    "volatile",
-    "while",
-];
-
 fn names_a_keyword(node: Node<'_>, source: &[u8]) -> bool {
     node.child_by_field_name("name")
         .filter(|name| name.kind() == "identifier")
         .and_then(|name| name.utf8_text(source).ok())
-        .is_some_and(|name| RESERVED_KEYWORDS.contains(&name))
+        .is_some_and(|name| open_kioku_core::CSHARP_RESERVED_KEYWORDS.contains(&name))
 }
 
 /// A constructor or finalizer is named after the type declaring it.
@@ -223,11 +142,13 @@ fn names_its_type(node: Node<'_>, source: &[u8]) -> bool {
     }
     let own = node
         .child_by_field_name("name")
-        .and_then(|name| name.utf8_text(source).ok());
+        .and_then(|name| name.utf8_text(source).ok())
+        .map(csharp_name);
     let owner = owner(node)
         .filter(|owner| holds_members(owner.kind()))
         .and_then(|owner| owner.child_by_field_name("name"))
-        .and_then(|name| name.utf8_text(source).ok());
+        .and_then(|name| name.utf8_text(source).ok())
+        .map(csharp_name);
     own.is_some() && own == owner
 }
 
@@ -274,6 +195,249 @@ pub(crate) fn misreads_a_declaration(root: Node<'_>, source: &[u8]) -> bool {
                 return false;
             }
         }
+    }
+}
+
+/// What a C# file parsed with syntax errors may declare that its symbols do not record (#712).
+///
+/// Recovery loses a declaration three ways. It reads nothing inside an error node; it drops a
+/// declaration whose place it invented ([`symbol`]); and where it had to skip or invent a brace,
+/// the braces after that point no longer pair the way the source's do, so a member may sit
+/// under another type, or a method be read as a local function of the method before it. The
+/// first two keep the rest of the file where it was: what they lost is the text of the error
+/// nodes and the dropped declarations. After the third nothing in the file stands where it is
+/// known to, so every name of the file counts, and a nested type may be under the wrong type.
+pub(crate) fn unread(root: Node<'_>, source: &[u8]) -> open_kioku_core::CSharpUnread {
+    let mut methods = std::collections::BTreeSet::new();
+    let mut types = std::collections::BTreeSet::new();
+    let mut errors = Vec::new();
+    let mut braces_moved = false;
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.is_missing() && matches!(node.kind(), "{" | "}") {
+            braces_moved = true;
+        }
+        if node.is_error() {
+            let (opened, closed) =
+                leaves(node)
+                    .iter()
+                    .fold((0, 0), |(opened, closed), leaf| match leaf.kind() {
+                        "{" => (opened + 1, closed),
+                        "}" => (opened, closed + 1),
+                        _ => (opened, closed),
+                    });
+            braces_moved |= opened != closed;
+            errors.push(node);
+            continue;
+        }
+        if let Some((name, kind)) = declared(node, source) {
+            let type_like = is_type_declaration(node.kind());
+            if symbol(node, source, true).is_none() {
+                if type_like {
+                    types.insert(name.clone());
+                }
+                if type_like || matches!(kind, SymbolKind::Method | SymbolKind::Function) {
+                    methods.insert(name);
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.children(&mut cursor));
+    }
+    let mut placed = Vec::new();
+    for (name, declares) in errors
+        .iter()
+        .filter_map(|error| name_through_formatting(*error, source))
+    {
+        if declares {
+            methods.insert(name.clone());
+        }
+        types.insert(name);
+    }
+    for error in &errors {
+        // After a moved brace no error node stands where it is known to.
+        let place = (!braces_moved).then_some(&mut placed);
+        scan_names(
+            *error,
+            source,
+            !braces_moved,
+            &mut methods,
+            &mut types,
+            place,
+        );
+    }
+    if braces_moved {
+        scan_names(root, source, true, &mut methods, &mut types, None);
+        // A type recovery read inside another type may belong outside it, and one it read
+        // in a namespace may belong in another, or inside a type.
+        collect_types(root, source, &mut types);
+    }
+    open_kioku_core::CSharpUnread {
+        methods: methods.into_iter().collect(),
+        types: types.into_iter().collect(),
+        placed_types: placed,
+        ..Default::default()
+    }
+}
+
+/// Adds the names `region` writes directly before `(`, `<` or a directive, and not after `.`, to
+/// `methods` when `with_methods`, each read as [`csharp_name`] reads it. An error region also adds the types it declares: to `placed` with the
+/// qualified name the region's place gives one written outside every brace of the region, when
+/// `placed` is given, and to `types` otherwise.
+fn scan_names(
+    region: Node<'_>,
+    source: &[u8],
+    with_methods: bool,
+    methods: &mut std::collections::BTreeSet<String>,
+    types: &mut std::collections::BTreeSet<String>,
+    mut placed: Option<&mut Vec<open_kioku_core::CSharpLostType>>,
+) {
+    let leaves = leaves(region);
+    let text = |at: usize| {
+        leaves
+            .get(at)
+            .and_then(|leaf| leaf.utf8_text(source).ok())
+            .unwrap_or_default()
+    };
+    let mut depth = 0usize;
+    for (index, leaf) in leaves.iter().enumerate() {
+        match leaf.kind() {
+            "{" => depth += 1,
+            "}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        // Recovery may keep a name as an error leaf, not an identifier: any token spelled as
+        // a name counts, as the compiler reads it (`@Flush`, `\u0046lush`).
+        let name = csharp_name(text(index));
+        if !is_a_name(&name) {
+            continue;
+        }
+        let before = index.checked_sub(1).map(text).unwrap_or_default();
+        // A directive may stand between a name and its parameter list (`void` / `#if NET` /
+        // `Flush` / `#else` / `FlushLegacy` / `#endif` / `(..)`).
+        let declares = matches!(text(index + 1), "(" | "<")
+            || leaves
+                .get(index + 1)
+                .is_some_and(|next| next.kind().starts_with('#'));
+        if with_methods && declares && !NO_DECLARATION_AFTER.contains(&before) {
+            methods.insert(name.clone());
+        }
+        if !region.is_error()
+            || !matches!(before, "class" | "struct" | "interface" | "record" | "enum")
+        {
+            continue;
+        }
+        match placed.as_deref_mut() {
+            Some(placed) if depth == 0 => placed.push(open_kioku_core::CSharpLostType {
+                qualified_name: qualified_name(region, &name, source),
+                type_parameters: type_parameter_count(&leaves[index + 1..]),
+            }),
+            _ => {
+                types.insert(name);
+            }
+        }
+    }
+}
+
+/// The name an error node holding a formatting character cuts in two, and whether a `(` or `<`
+/// follows it: the grammar ends a name at a formatting character and skips what follows, where
+/// C# reads on through it (`Fl` + soft hyphen + `ushB(` declares `FlushB`, `class Lo` + soft
+/// hyphen + `g` declares `Log`). Any such name may be a type's.
+fn name_through_formatting(error: Node<'_>, source: &[u8]) -> Option<(String, bool)> {
+    let text = std::str::from_utf8(source).ok()?;
+    let inside = text.get(error.start_byte()..error.end_byte())?;
+    if !inside.chars().any(open_kioku_core::is_format_character) {
+        return None;
+    }
+    let part = |c: char| c == '_' || c.is_alphanumeric() || open_kioku_core::is_format_character(c);
+    let start = text[..error.start_byte()]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| part(c))
+        .last()
+        .map_or(error.start_byte(), |(at, _)| at);
+    let rest = &text[error.end_byte()..];
+    let end = error.end_byte()
+        + rest
+            .char_indices()
+            .find(|&(_, c)| !part(c))
+            .map_or(rest.len(), |(at, _)| at);
+    let follows = text[end..].trim_start().starts_with(['(', '<']);
+    let name = csharp_name(&text[start..end]);
+    is_a_name(&name).then_some((name, follows))
+}
+
+/// Whether `token`, read as [`csharp_name`] reads it, is a name a declaration can have: a token
+/// that starts as an identifier does, a contextual keyword included, and is no reserved keyword.
+fn is_a_name(token: &str) -> bool {
+    let bare = token.strip_prefix('@').unwrap_or(token);
+    bare.chars()
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && (token.starts_with('@') || !open_kioku_core::CSHARP_RESERVED_KEYWORDS.contains(&bare))
+}
+
+/// Tokens no declaration's name follows. A method, constructor, local function or extension
+/// block member writes its name after its return type, a modifier, an attribute or the end of
+/// the member before it: a name before `(` or `<` that follows one of these is a call
+/// (`x.Run(`, `new Entry(`, `= Make(`, `return Make(`), never a declaration.
+pub(crate) const NO_DECLARATION_AFTER: &[&str] = &[
+    ".", "new", "return", "await", "throw", "in", "=", "=>", "==", "!=", "(", ",", "!", "&&", "||",
+    "??", ":", "+", "-",
+];
+
+/// How many type parameters the leaves after a declared name list: `<T, U>` holds two.
+fn type_parameter_count(after: &[Node<'_>]) -> usize {
+    if after.first().map(Node::kind) != Some("<") {
+        return 0;
+    }
+    let mut depth = 0usize;
+    let mut count = 1;
+    for leaf in after {
+        match leaf.kind() {
+            "<" => depth += 1,
+            ">" => {
+                depth -= 1;
+                if depth == 0 {
+                    return count;
+                }
+            }
+            "," if depth == 1 => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Every leaf of `node`'s tree, in order, but comments.
+fn leaves(node: Node<'_>) -> Vec<Node<'_>> {
+    fn collect<'tree>(node: Node<'tree>, found: &mut Vec<Node<'tree>>) {
+        if node.child_count() == 0 {
+            if node.kind() != "comment" {
+                found.push(node);
+            }
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            collect(child, found);
+        }
+    }
+    let mut found = Vec::new();
+    collect(node, &mut found);
+    found
+}
+
+/// The names of the type declarations under `node`.
+fn collect_types(node: Node<'_>, source: &[u8], types: &mut std::collections::BTreeSet<String>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if is_type_declaration(child.kind()) {
+            if let Some((name, _)) = declared(child, source) {
+                types.insert(name);
+            }
+        }
+        collect_types(child, source, types);
     }
 }
 
@@ -330,7 +494,11 @@ fn local_function_is_placed(node: Node<'_>, source: &[u8], recovered: bool) -> b
 
 fn declared(node: Node<'_>, source: &[u8]) -> Option<(String, SymbolKind)> {
     let text = |node: Node<'_>| node.utf8_text(source).ok().map(compact);
-    let name = || node.child_by_field_name("name").and_then(text);
+    let name = || {
+        node.child_by_field_name("name")
+            .and_then(text)
+            .map(|name| csharp_name(&name))
+    };
     let through_interface = |name: String| match explicit_interface(node, source) {
         Some(interface) => format!("{interface}.{name}"),
         None => name,
@@ -338,7 +506,7 @@ fn declared(node: Node<'_>, source: &[u8]) -> Option<(String, SymbolKind)> {
     match node.kind() {
         "namespace_declaration" | FILE_SCOPED_NAMESPACE => {
             let name = node.child_by_field_name("name")?.utf8_text(source).ok()?;
-            Some((squeeze(name), SymbolKind::Package))
+            Some((csharp_name(&squeeze(name)), SymbolKind::Package))
         }
         "class_declaration"
         | "struct_declaration"
@@ -405,7 +573,7 @@ fn explicit_interface(node: Node<'_>, source: &[u8]) -> Option<String> {
     let specifier = node
         .children(&mut cursor)
         .find(|child| child.kind() == "explicit_interface_specifier")?;
-    let interface = unalias(&squeeze(specifier.utf8_text(source).ok()?));
+    let interface = unalias(&csharp_name(&squeeze(specifier.utf8_text(source).ok()?)));
     let interface = interface.trim_end_matches('.');
     (!interface.is_empty()).then(|| interface.to_string())
 }
@@ -579,7 +747,7 @@ pub(crate) fn file_scoped_namespace(unit: Node<'_>) -> Option<Node<'_>> {
 fn name_text(node: Node<'_>, source: &[u8]) -> Option<String> {
     node.child_by_field_name("name")
         .and_then(|name| name.utf8_text(source).ok())
-        .map(compact)
+        .map(|name| csharp_name(&compact(name)))
         .filter(|name| !name.is_empty())
 }
 
@@ -734,6 +902,29 @@ fn squeeze(text: &str) -> String {
     text.split_whitespace().collect()
 }
 
+/// A type as it is written, for resolution to look up the way C# does: the dotted path of its
+/// names without type arguments, `Acme.Ledger.Entry` of `Acme.Ledger.Entry<int>`, and `global::`
+/// kept in front of a name that starts at the global namespace. A name qualified by an extern
+/// alias (`Vendor::Entry`) keeps its `::`, which names no namespace resolution can reach. `None`
+/// for a type no declaration is named by: a predefined type, an array, a pointer or a tuple.
+fn type_path(node: Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "identifier" | "generic_name" => simple_name(node, source),
+        "qualified_name" => Some(format!(
+            "{}.{}",
+            type_path(node.child_by_field_name("qualifier")?, source)?,
+            simple_name(node.child_by_field_name("name")?, source)?
+        )),
+        "alias_qualified_name" => Some(format!(
+            "{}::{}",
+            csharp_name(node.child_by_field_name("alias")?.utf8_text(source).ok()?),
+            simple_name(node.child_by_field_name("name")?, source)?
+        )),
+        "nullable_type" => type_path(node.named_child(0)?, source),
+        _ => None,
+    }
+}
+
 /// The last simple name of a type or member reference, without type arguments or a qualifier:
 /// `Entry` of `Acme.Ledger.Entry<int>`.
 fn simple_name(node: Node<'_>, source: &[u8]) -> Option<String> {
@@ -746,7 +937,7 @@ fn simple_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         "nullable_type" => return simple_name(node.named_child(0)?, source),
         _ => return None,
     };
-    name.utf8_text(source).ok().map(str::to_string)
+    name.utf8_text(source).ok().map(csharp_name)
 }
 
 /// What a call expression calls: the member's name, the text it is reached through (`this`,
@@ -771,14 +962,26 @@ pub(crate) fn call(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Stri
                         .child_by_field_name("expression")
                         .or_else(|| function.child(0))?;
                     let receiver = compact(receiver.utf8_text(source).ok()?);
+                    // A literal is left as written; a name is read as the compiler reads it.
+                    let receiver = if receiver.contains(['"', '\'']) {
+                        receiver
+                    } else {
+                        csharp_name(&receiver)
+                    };
                     (!receiver.is_empty()).then_some((name, Some(receiver), false))
                 }
                 _ => None,
             }
         }
+        // The type is looked up as written: `new Vendor.Logging.Logger()` is no `Logger` of a
+        // namespace the file opens.
         "object_creation_expression" => {
-            let name = simple_name(node.child_by_field_name("type")?, source)?;
-            Some((name.clone(), Some(name), true))
+            let written = node.child_by_field_name("type")?;
+            Some((
+                simple_name(written, source)?,
+                Some(type_path(written, source)?),
+                true,
+            ))
         }
         _ => None,
     }
@@ -786,17 +989,45 @@ pub(crate) fn call(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Stri
 
 /// The names a declaration binds, each with the type it declares (`None` for `var`) and the
 /// type its initializer constructs: a local or a field (`Entry e = new Entry()`), a parameter,
-/// and a property, which is read through like a field.
+/// and a property, which is read through like a field. A type is written as [`type_path`]
+/// reads it.
+///
+/// Every other local C# declares is bound too, with no type: a `foreach`, pattern, `out var`,
+/// `catch`, query or implicitly typed lambda variable, and a parameter or property of a
+/// predefined, array or tuple type. Such a name has no type to resolve a call through, but it
+/// hides a field or local of its name further out, which a call through it is not a call
+/// through (C# spec, "Simple names"). The binding stands where the declaration starts, in the
+/// scope around it; one whose scope ends sooner, such as a `foreach` variable's, then hides the
+/// outer name for the rest of that scope too, which leaves a call through it unproven rather
+/// than proven through the wrong declaration.
 pub(crate) fn bindings(
     node: Node<'_>,
     source: &[u8],
 ) -> Vec<(String, Option<String>, Option<String>)> {
     let type_text = |node: Node<'_>| {
         (node.kind() != "implicit_type")
-            .then(|| simple_name(node, source))
+            .then(|| type_path(node, source))
             .flatten()
     };
-    let text = |node: Node<'_>| node.utf8_text(source).ok().map(str::to_string);
+    let text = |node: Node<'_>| node.utf8_text(source).ok().map(csharp_name);
+    let untyped = |name: Option<String>| {
+        name.into_iter()
+            .filter(|name| !name.is_empty() && name != "_")
+            .map(|name| (name, None, None))
+            .collect::<Vec<_>>()
+    };
+    // The range variable of `let n = ..`, `join [T] e in ..` and `.. into g`: the first name the
+    // clause holds that is not its type; the names after it are expressions.
+    let range_variable = |node: Node<'_>| {
+        let written = node.child_by_field_name("type");
+        let mut cursor = node.walk();
+        let found = node
+            .named_children(&mut cursor)
+            .filter(|child| Some(*child) != written)
+            .find(|child| child.kind() == "identifier")
+            .and_then(text);
+        untyped(found)
+    };
     match node.kind() {
         "variable_declaration" => {
             let declared = node.child_by_field_name("type").and_then(type_text);
@@ -809,18 +1040,57 @@ pub(crate) fn bindings(
                         .filter_map(|index| declarator.named_child(index))
                         .find(|value| value.kind() == "object_creation_expression")
                         .and_then(|value| value.child_by_field_name("type"))
-                        .and_then(|ty| simple_name(ty, source));
+                        .and_then(|ty| type_path(ty, source));
                     Some((name, declared.clone(), constructed))
                 })
                 .collect()
         }
         "parameter" | "property_declaration" => {
-            let name = node.child_by_field_name("name").and_then(text);
+            let Some(name) = node.child_by_field_name("name").and_then(text) else {
+                return Vec::new();
+            };
             let declared = node.child_by_field_name("type").and_then(type_text);
-            match (name, declared) {
-                (Some(name), Some(declared)) => vec![(name, Some(declared), None)],
-                _ => Vec::new(),
-            }
+            vec![(name, declared, None)]
+        }
+        // `x => ..`: the parameter of an implicitly typed lambda.
+        "implicit_parameter" => untyped(text(node)),
+        // `foreach (var item in ..)`; a deconstructing `foreach (var (a, b) in ..)` binds its
+        // names through the designation it holds.
+        "foreach_statement" => untyped(
+            node.child_by_field_name("left")
+                .filter(|left| left.kind() == "identifier")
+                .and_then(text),
+        ),
+        // `o is Draft d`, `case Draft { Open: true } d`, `var d`, `[.., var last]`, `out var d`,
+        // `out Draft d`, `catch (DraftError e)`, `from d in ..`, `let n = ..`, `join e in ..`,
+        // `.. into g`, and the names of a designation `var (a, b)`.
+        "declaration_pattern"
+        | "recursive_pattern"
+        | "var_pattern"
+        | "list_pattern"
+        | "declaration_expression"
+        | "catch_declaration"
+        | "from_clause"
+        | "parenthesized_variable_designation"
+        | "tuple_pattern" => {
+            let mut cursor = node.walk();
+            node.children_by_field_name("name", &mut cursor)
+                .filter(|name| name.kind() == "identifier")
+                .filter_map(text)
+                .filter(|name| !name.is_empty() && name != "_")
+                .map(|name| (name, None, None))
+                .collect()
+        }
+        "let_clause" | "join_clause" | "join_into_clause" => range_variable(node),
+        // A query continuation, `.. into g select g`, names its variable in the query itself.
+        "query_expression" => {
+            let mut cursor = node.walk();
+            node.named_children(&mut cursor)
+                .filter(|child| child.kind() == "identifier")
+                .filter_map(text)
+                .filter(|name| !name.is_empty())
+                .map(|name| (name, None, None))
+                .collect()
         }
         _ => Vec::new(),
     }
@@ -835,7 +1105,7 @@ pub(crate) fn using(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Str
     let alias = node
         .child_by_field_name("name")
         .and_then(|name| name.utf8_text(source).ok())
-        .map(str::to_string);
+        .map(csharp_name);
     let mut cursor = node.walk();
     let target = node
         .named_children(&mut cursor)
@@ -846,11 +1116,11 @@ pub(crate) fn using(node: Node<'_>, source: &[u8]) -> Option<(String, Option<Str
                 "qualified_name" | "identifier" | "generic_name"
             )
         })?;
-    let target = compact(target.utf8_text(source).ok()?);
+    let target = csharp_name(&compact(target.utf8_text(source).ok()?));
     (!target.is_empty()).then_some((target, alias))
 }
 
-/// The types a declaration's base list names, in order, by simple name.
+/// The types a declaration's base list names, in order, as [`type_path`] writes them.
 pub(crate) fn bases(node: Node<'_>, source: &[u8]) -> Vec<String> {
     if node.kind() != "base_list" {
         return Vec::new();
@@ -858,11 +1128,11 @@ pub(crate) fn bases(node: Node<'_>, source: &[u8]) -> Vec<String> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .filter_map(|child| match child.kind() {
-            "primary_constructor_base_type" => simple_name(
+            "primary_constructor_base_type" => type_path(
                 child.child_by_field_name("type").or(child.named_child(0))?,
                 source,
             ),
-            _ => simple_name(child, source),
+            _ => type_path(child, source),
         })
         .collect()
 }
@@ -893,6 +1163,29 @@ mod tests {
         parse_file(&file(path), source).expect("C# source parses")
     }
 
+    /// A file parsed with syntax errors records what it may declare unseen: after a brace
+    /// recovery had to invent or skip, every name written before `(` or `<` that no call alone
+    /// writes, and every type, since none stands where it is known to.
+    #[test]
+    fn a_file_with_a_moved_brace_records_what_it_may_declare() {
+        let source = "namespace Acme\n{\n    public class Shelf\n    {\n        public void Post(int n)\n        {\n            if (n > 0) {\n                Notify(new Entry(n), x.Push(n));\n            }\n        }\n    }\n    }\n\n    public class Label<T>\n    {\n        public void Print() { return Render(); }\n    }\n}\n";
+        let facts = parse("src/Shelf.cs", source);
+        assert!(facts.syntax_errors);
+        let unread = facts
+            .csharp_unread
+            .expect("a file with syntax errors records what it may hide");
+        assert!(!unread.by_pattern);
+        assert_eq!(unread.methods, ["Label", "Notify", "Post", "Print"]);
+        assert_eq!(unread.types, ["Label", "Shelf"]);
+        assert!(unread.placed_types.is_empty());
+
+        let clean = parse(
+            "src/Clean.cs",
+            "namespace Acme;\n\npublic class Clean { }\n",
+        );
+        assert_eq!(clean.csharp_unread, None);
+    }
+
     /// The facts relationships are resolved from: every call with what it is reached through,
     /// each binding with its type, each `using` and each base, in source order.
     #[test]
@@ -916,9 +1209,10 @@ mod tests {
         assert_eq!(
             calls,
             vec![
-                // A constructor call is named after its type, whatever qualifies it.
+                // A constructor call is named after its type and reached through the type as
+                // written, qualifier and all.
                 ("Logger", Some("Logger"), ReceiverKind::Type),
-                ("Entry", Some("Entry"), ReceiverKind::Type),
+                ("Entry", Some("Acme.Model.Entry"), ReceiverKind::Type),
                 // A capitalised receiver may be a property: it is a value until resolved.
                 ("Create", Some("Entry"), ReceiverKind::Value),
                 ("Post", None, ReceiverKind::None),
@@ -946,8 +1240,10 @@ mod tests {
                 ("_log", Some("ILogger"), Some("Logger")),
                 ("Inner", Some("IClient"), None),
                 ("options", Some("Options"), None),
-                // A predefined type names no declaration.
-                ("a", None, Some("Entry")),
+                // A predefined type names no declaration, but the parameter still hides what
+                // shares its name.
+                ("n", None, None),
+                ("a", None, Some("Acme.Model.Entry")),
                 ("b", Some("Entry"), None),
                 ("entry", Some("Entry"), None),
             ]
@@ -987,6 +1283,54 @@ mod tests {
                 ("IClient", InheritanceKind::Implements, 1),
             ]
         );
+    }
+
+    /// Every local C# declares is bound, with no type where none is read, so that it hides a
+    /// field of its name; a type keeps the qualifier it is written with.
+    #[test]
+    fn every_local_is_bound_and_a_written_type_keeps_its_qualifier() {
+        let facts = parse(
+            "src/Desk.cs",
+            "namespace Acme;\npublic class Desk : Vendor.Web.Page, global::Acme.IDesk\n{\n    Vendor.Store store;\n    void Run(System.Collections.Generic.List<Draft> drafts, object o, int[] counts, (int, int) pair)\n    {\n        foreach (var item in drafts) { }\n        if (o is Draft d) { }\n        try { } catch (DraftError e) { }\n        Make(out var made);\n        drafts.ForEach(x => x.Save());\n        var q = from f in drafts let g = f join h in drafts on f equals h into j select j;\n        var ext = new Ext::Entry();\n    }\n}\n",
+        );
+        let bindings = facts
+            .bindings
+            .iter()
+            .map(|binding| {
+                (
+                    binding.name.as_str(),
+                    binding.declared_type.as_deref(),
+                    binding.inferred_type.as_deref(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            bindings,
+            vec![
+                ("store", Some("Vendor.Store"), None),
+                ("drafts", Some("System.Collections.Generic.List"), None),
+                ("o", None, None),
+                ("counts", None, None),
+                ("pair", None, None),
+                ("item", None, None),
+                ("d", None, None),
+                ("e", None, None),
+                ("made", None, None),
+                ("x", None, None),
+                ("q", None, None),
+                ("f", None, None),
+                ("g", None, None),
+                ("h", None, None),
+                ("j", None, None),
+                ("ext", None, Some("Ext::Entry")),
+            ]
+        );
+        let bases = facts
+            .inheritance
+            .iter()
+            .map(|site| site.parent_name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(bases, vec!["Vendor.Web.Page", "global::Acme.IDesk"]);
     }
 
     fn find<'a>(facts: &'a SyntaxFacts, qualified: &str) -> &'a Symbol {

@@ -16,30 +16,30 @@
           "typescript": "ri3-language-semantics-v1"
         },
         "parser_semantics": {
-          "csharp": "tier1-parser-semantics-v24",
-          "go": "tier1-parser-semantics-v24",
-          "java": "tier1-parser-semantics-v24",
-          "javascript": "tier1-parser-semantics-v24",
-          "python": "tier1-parser-semantics-v24",
-          "rust": "tier1-parser-semantics-v24",
-          "typescript": "tier1-parser-semantics-v24"
+          "csharp": "tier1-parser-semantics-v27",
+          "go": "tier1-parser-semantics-v27",
+          "java": "tier1-parser-semantics-v27",
+          "javascript": "tier1-parser-semantics-v27",
+          "python": "tier1-parser-semantics-v27",
+          "rust": "tier1-parser-semantics-v27",
+          "typescript": "tier1-parser-semantics-v27"
         },
         "project_resolver_version": "project-resolver-v6",
         "proof_policy_version": "ri3-proof-policy-v1",
-        "relationship_resolver_version": "ri3-relationship-resolver-v44",
+        "relationship_resolver_version": "ri3-relationship-resolver-v46",
         "stable_identity_version": "stable-identity-v2",
         "version": 1
       },
-      "fingerprint": "2d566777dfcb94756b9c06854c469c9db859020a3e8315ae66089f1d300f0fc4"
+      "fingerprint": "6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589"
     },
     "analysis_semantics_status": {
       "affected_components": [],
       "affected_languages": [],
-      "current_fingerprint": "2d566777dfcb94756b9c06854c469c9db859020a3e8315ae66089f1d300f0fc4",
+      "current_fingerprint": "6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589",
       "reasons": [],
       "recommended_action": "none",
       "status": "compatible",
-      "stored_fingerprint": "2d566777dfcb94756b9c06854c469c9db859020a3e8315ae66089f1d300f0fc4"
+      "stored_fingerprint": "6d2153575c9bccd6839fae1f40e4aad9ee9174a717f9b27fc679bb146a0d9589"
     },
     "chunk_count": 1,
     "coverage": null,

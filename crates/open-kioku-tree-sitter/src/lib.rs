@@ -117,6 +117,9 @@ pub fn parse_file(file: &File, content: &str) -> Result<SyntaxFacts> {
 
     walk(file, content, tree.root_node(), &mut ctx, &mut out);
     out.syntax_errors = syntax_errors;
+    if syntax_errors && file.language == Language::CSharp {
+        out.csharp_unread = Some(csharp::unread(tree.root_node(), content.as_bytes()));
+    }
     out.package_declaration = package_declaration(file, content, tree.root_node());
     if file.language == Language::Rust {
         let (opaque, names) = top_level_item_macros(content.as_bytes(), tree.root_node());
@@ -2734,8 +2737,9 @@ fn extract_inheritance(
                 for (order, parent_name) in
                     csharp::bases(node, source_bytes).into_iter().enumerate()
                 {
-                    // The syntax does not say which base is the class: by the convention the
-                    // whole ecosystem keeps, an interface is `I` and a capital.
+                    // The syntax does not say which base is the class. Resolution reads it from
+                    // the declaration the entry names; the `I` and capital convention only labels
+                    // an entry no declaration of the repository answers to.
                     let mut letters = parent_name.chars();
                     let interface = letters.next() == Some('I')
                         && letters.next().is_some_and(char::is_uppercase);

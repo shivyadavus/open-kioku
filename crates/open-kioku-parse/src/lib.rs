@@ -44,6 +44,15 @@ impl Parser for HeuristicParser {
             // types were all inside error nodes. Patterns name them at heuristic provenance.
             syntax.symbols.extend(pattern_symbols(file, content));
         }
+        if file.language == Language::CSharp
+            && syntax
+                .symbols
+                .iter()
+                .any(|symbol| symbol.provenance == EvidenceSourceType::Heuristic)
+        {
+            // Read by pattern only: no member of its types is known (#712).
+            syntax.csharp_unread = Some(csharp_fallback::unread(file, content));
+        }
         dedupe_symbols(&mut syntax.symbols);
 
         let analysis_facts = extract_analysis_facts(file, content, &syntax.symbols);

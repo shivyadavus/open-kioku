@@ -34,17 +34,19 @@ pub(crate) fn collect_parent_type_candidates(
     repository: &SemanticRepository,
     scopes: Option<&ScopeIndex>,
 ) -> Vec<ParentTypeCandidate> {
-    collect_parent_type_candidate_set(child, parent_name, symbols, repository, scopes).0
+    collect_parent_type_candidate_set(child, parent_name, symbols, repository, scopes, None).0
 }
 
 /// [`collect_parent_type_candidates`], with the files of a module whose file configuration
-/// selects when an import through it reached a candidate (#625).
+/// selects when an import through it reached a candidate (#625). With `inheritance`, a C# base
+/// list also reaches the nested types the enclosing types inherit.
 fn collect_parent_type_candidate_set(
     child: &Symbol,
     parent_name: &str,
     symbols: &SymbolIndex,
     repository: &SemanticRepository,
     scopes: Option<&ScopeIndex>,
+    inheritance: Option<&crate::inheritance::InheritanceIndex>,
 ) -> (Vec<ParentTypeCandidate>, Option<RustModuleFiles>) {
     let mut configured = None::<RustModuleFiles>;
     let mut candidates = BTreeMap::<String, ParentTypeCandidate>::new();
@@ -69,6 +71,7 @@ fn collect_parent_type_candidate_set(
         for (target, via_using) in crate::context::csharp_types_named(
             repository,
             symbols,
+            inheritance,
             &child.file_id,
             within,
             parent_name,
@@ -218,9 +221,18 @@ pub fn resolve_inheritance_relationship_outcome(
         ctx.symbols,
         ctx.repository,
         Some(ctx.scopes),
+        Some(ctx.inheritance),
     );
+    // A C# base list does not say which entry is a class: the declaration an entry names does.
+    let kind = match child.language {
+        Language::CSharp => {
+            csharp_base_kind(child, &parent_candidates, ctx.symbols).unwrap_or(site.kind)
+        }
+        _ => site.kind,
+    };
+    let edge_type = inheritance_edge_type(&kind);
     if parent_candidates.is_empty()
-        && site.kind == InheritanceKind::TraitImpl
+        && kind == InheritanceKind::TraitImpl
         && child.language == Language::Rust
     {
         if let Some((identity, via_import)) = rust_external_trait(child, &site.parent_name, ctx) {
@@ -261,7 +273,7 @@ pub fn resolve_inheritance_relationship_outcome(
             crate::typed_calls::configured_type_message(
                 &format!(
                     "explicit {:?} declaration of {} through a Rust import",
-                    site.kind, site.parent_name
+                    kind, site.parent_name
                 ),
                 files,
             ),
@@ -271,7 +283,7 @@ pub fn resolve_inheritance_relationship_outcome(
             ambiguity_strings(&target_ids),
             format!(
                 "explicit {:?} declaration candidate for {}",
-                site.kind, site.parent_name
+                kind, site.parent_name
             ),
         ),
     };
@@ -327,7 +339,7 @@ pub fn resolve_inheritance_relationship_outcome(
                 ));
             }
             if matches!(
-                site.kind,
+                kind,
                 InheritanceKind::Implements | InheritanceKind::TraitImpl
             ) && ctx
                 .symbols
@@ -360,6 +372,30 @@ pub fn resolve_inheritance_relationship_outcome(
         None => evaluate_candidates(&edge_type, candidates),
     };
     (edge_type, outcome)
+}
+
+/// How a C# type takes the type a base list entry names (C# spec, "Base classes" and "Interface
+/// implementations"): a class extends a class and implements an interface, an interface extends
+/// its base interfaces, a struct implements them. `None` when the candidates are not all one
+/// kind, or there is none.
+fn csharp_base_kind(
+    child: &Symbol,
+    candidates: &[ParentTypeCandidate],
+    symbols: &SymbolIndex,
+) -> Option<InheritanceKind> {
+    let mut kinds = candidates
+        .iter()
+        .filter_map(|candidate| symbols.get(&candidate.target))
+        .map(|target| target.kind == SymbolKind::Interface);
+    let interface = kinds.next()?;
+    if !kinds.all(|other| other == interface) {
+        return None;
+    }
+    Some(if interface && child.kind != SymbolKind::Interface {
+        InheritanceKind::Implements
+    } else {
+        InheritanceKind::Extends
+    })
 }
 
 /// Traits of the Rust standard prelude, in any edition, that code names without importing them.

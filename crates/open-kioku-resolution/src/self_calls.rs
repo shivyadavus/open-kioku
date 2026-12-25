@@ -1,6 +1,6 @@
 use crate::context::ResolutionContext;
 use crate::pipeline::{evaluate_candidates, ResolutionOutcome};
-use open_kioku_core::{CallSite, GraphEdgeType, SymbolId};
+use open_kioku_core::{CallSite, GraphEdgeType, Language, SymbolId};
 use std::collections::BTreeSet;
 
 pub(crate) fn resolve_self_member_outcome(
@@ -53,7 +53,48 @@ pub(crate) fn resolve_self_member_outcome(
         return evaluate_candidates(&GraphEdgeType::Calls, Vec::new());
     }
 
-    let direct = crate::typed_calls::find_members_by_name(ctx, &parent_type_id, &call.callee_name);
+    let mut direct =
+        crate::typed_calls::find_members_by_name(ctx, &parent_type_id, &call.callee_name);
+    if let Some((others, reason)) = crate::csharp_lookup::member_doubt(
+        ctx.repository,
+        ctx.symbols,
+        ctx.inheritance,
+        &parent_type_id,
+        &call.callee_name,
+        &direct,
+        call.caller_symbol_id.as_ref(),
+    ) {
+        direct.extend(others);
+        direct.sort_by(|left, right| left.0.cmp(&right.0));
+        direct.dedup();
+        return crate::typed_calls::evaluate_doubtful_member_targets(call, ctx, direct, &reason);
+    }
+    if ctx.language == Language::CSharp && !direct.is_empty() {
+        // `this.Save("a", 2)` binds an extension method as `store.Save("a", 2)` does.
+        let extensions = crate::typed_calls::csharp_extension_methods(ctx, &call.callee_name);
+        let within =
+            crate::context::enclosing_qualified_name(ctx.scopes, ctx.symbols, &call.scope_id);
+        let unread = crate::csharp_lookup::unread_extension_doubt(
+            ctx.repository,
+            ctx.symbols,
+            &within,
+            &call.callee_name,
+        );
+        if !extensions.is_empty() || unread.is_some() {
+            direct.extend(extensions);
+            direct.sort_by(|left, right| left.0.cmp(&right.0));
+            direct.dedup();
+            let reason = unread.unwrap_or_else(|| {
+                format!(
+                    "an extension `{}` may be the method C# binds",
+                    call.callee_name
+                )
+            });
+            return crate::typed_calls::evaluate_doubtful_member_targets(
+                call, ctx, direct, &reason,
+            );
+        }
+    }
     if !direct.is_empty() {
         return crate::typed_calls::evaluate_direct_member_targets(call, ctx, direct);
     }
