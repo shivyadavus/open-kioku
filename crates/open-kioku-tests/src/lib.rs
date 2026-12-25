@@ -3,10 +3,14 @@ use open_kioku_core::{
     TestExclusionReason, TestSelectionTier, TestTarget,
 };
 use open_kioku_errors::Result;
-use open_kioku_storage::MetadataStore;
+use open_kioku_storage::{GraphStore, MetadataStore};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+mod proven_links;
+
+use proven_links::{proven_links, ProvenLinks};
 
 /// Most excluded targets a [`TestSelection`] names; the rest are counted, not listed.
 pub const EXCLUDED_TEST_SAMPLE_LIMIT: usize = 5;
@@ -180,11 +184,27 @@ struct RankedTests {
 
 pub struct TestSelector<'a> {
     store: &'a dyn MetadataStore,
+    graph: Option<&'a dyn GraphStore>,
 }
 
 impl<'a> TestSelector<'a> {
     pub fn new(store: &'a dyn MetadataStore) -> Self {
-        Self { store }
+        Self { store, graph: None }
+    }
+
+    /// Read proven relationships from `graph` as well: a C# test with a proven call or type use
+    /// of the changed file is linked to it as strong evidence (see `proven_links`). Without a
+    /// graph store, no test is linked that way.
+    pub fn with_graph(mut self, graph: &'a dyn GraphStore) -> Self {
+        self.graph = Some(graph);
+        self
+    }
+
+    fn proven_links(&self, path: &Path) -> Result<ProvenLinks> {
+        match self.store.get_file_by_path(path)? {
+            Some(file) => proven_links(self.store, self.graph, &file),
+            None => Ok(ProvenLinks::default()),
+        }
     }
 
     fn get_tests_for_path(
@@ -369,8 +389,9 @@ impl<'a> TestSelector<'a> {
         let git_facts = self.git_history_facts_for_path(path)?;
         let validation_facts = self.validation_facts()?;
         let changed_file_id = self.store.get_file_by_path(path)?.map(|file| file.id);
+        let links = self.proven_links(path)?;
         let mut scored = Vec::new();
-        let candidates = self.get_tests_for_path(path, &std::collections::HashSet::new())?;
+        let candidates = self.get_tests_for_path(path, &links.files.iter().cloned().collect())?;
         for mut test in candidates.runnable {
             let test_path = files_by_id
                 .get(&test.file_id)
@@ -394,6 +415,7 @@ impl<'a> TestSelector<'a> {
                 test.reason = format!("{}; test metadata shares path token", test.reason);
             }
             let mut strong_evidence = Vec::new();
+            score += apply_proven_link_signal(&mut test, &links, &mut strong_evidence);
             let runtime_bump = apply_runtime_test_signal_with_searchable(
                 &mut test,
                 &runtime_facts,
@@ -531,8 +553,16 @@ impl<'a> TestSelector<'a> {
             test_symbols_by_file.insert(file_id.clone(), test_symbols);
         }
 
+        let links = self.proven_links(path)?;
         let mut scored = Vec::new();
-        let candidates = self.get_tests_for_path(path, &test_files_with_overlap)?;
+        let candidates = self.get_tests_for_path(
+            path,
+            &test_files_with_overlap
+                .iter()
+                .chain(links.files.iter())
+                .cloned()
+                .collect(),
+        )?;
         for mut test in candidates.runnable {
             let test_path = files_by_id
                 .get(&test.file_id)
@@ -566,6 +596,7 @@ impl<'a> TestSelector<'a> {
                     "exact symbol-reference overlap with changed file ({overlap})"
                 ));
             }
+            score += apply_proven_link_signal(&mut test, &links, &mut strong_evidence);
             if !changed_stem.is_empty() && searchable.contains(&changed_stem) {
                 score += 0.2;
                 test.reason = format!("{}; test metadata matches changed file stem", test.reason);
@@ -679,6 +710,41 @@ impl<'a> TestSelector<'a> {
         self.store
             .analysis_facts(Some(EvidenceSourceType::ExternalIntegration), 2_000)
     }
+}
+
+/// Most proven relationships a linked test's reason names; the rest are counted.
+const PROVEN_LINK_EVIDENCE_LIMIT: usize = 3;
+
+/// A C# test linked to the changed file through proven relationships (see `proven_links`) is
+/// raised as an exact symbol-reference overlap is, and the link is strong evidence: it is a
+/// structural fact, not a name match. Returns the score it adds.
+fn apply_proven_link_signal(
+    test: &mut TestTarget,
+    links: &ProvenLinks,
+    strong_evidence: &mut Vec<String>,
+) -> f32 {
+    if links.is_empty() {
+        return 0.0;
+    }
+    let Some(evidence) = links.evidence_for(test) else {
+        return 0.0;
+    };
+    let mut named = evidence
+        .iter()
+        .take(PROVEN_LINK_EVIDENCE_LIMIT)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ");
+    if evidence.len() > PROVEN_LINK_EVIDENCE_LIMIT {
+        named = format!(
+            "{named}; and {} more",
+            evidence.len() - PROVEN_LINK_EVIDENCE_LIMIT
+        );
+    }
+    let summary = format!("proven relationship into the changed file: {named}");
+    test.reason = format!("{}; {summary}", test.reason);
+    strong_evidence.push(summary);
+    0.5 + evidence.len().min(5) as f32 * 0.05
 }
 
 /// Apply the RI3.7 test-selection rule: only authority-grade or policy-accepted corroborating
